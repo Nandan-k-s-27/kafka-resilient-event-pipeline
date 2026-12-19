@@ -1,0 +1,27 @@
+[project]
+name = "kafka-resilient-event-pipeline"
+version = "0.1.0"
+description = "KRaft Kafka streaming pipeline with Schema Registry BACKWARD gates, idempotent MERGE sink, 10-minute watermarks, DLQ replay, and chaos benchmarks"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "confluent-kafka>=2.5.0",
+    "fastavro>=1.9.4",
+    "jsonschema>=4.22.0",
+    "psycopg[binary]>=3.2.0",
+    "pydantic>=2.7.0",
+    "prometheus-client>=0.20.0",
+    "rich>=13.7.0",
+    "typer>=0.12.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "requests>=2.31.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "."]
+addopts = "-v --tb=short"

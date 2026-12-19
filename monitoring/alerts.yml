@@ -1,0 +1,57 @@
+groups:
+  - name: kafka_resilient_pipeline_sla
+    interval: 15s
+    rules:
+      - alert: ConsumerLagHigh
+        expr: kafka_consumer_lag_total > 500
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Kafka consumer lag exceeded SLA threshold (>500 messages)"
+          description: "Total lag for orders-mergesink-v1 is {{ $value }} messages."
+
+      - alert: PartitionLagSkew
+        expr: max(kafka_consumer_lag) > 300
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Single Kafka partition lag is skewed (>300 messages)"
+          description: "Partition {{ $labels.partition }} has {{ $value }} uncommitted messages."
+
+      - alert: PipelineFreshnessStale
+        expr: pipeline_freshness_staleness_seconds > 120
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Sink freshness breached 2-minute SLA"
+          description: "No committed events written to sink for {{ $value }} seconds."
+
+      - alert: PoisonPillDLQDetected
+        expr: increase(pipeline_dlq_routed_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Malformed or future-skewed events routed to orders.events.dlq"
+          description: "Inspect with `python src/cli/dlq_replay.py inspect`."
+
+      - alert: HighEndToEndP99Latency
+        expr: pipeline_e2e_latency_ms{quantile="0.99"} > 2000
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "End-to-end p99 latency exceeded 2,000 ms SLA"
+          description: "Observed p99 latency is {{ $value }} ms."
+
+      - alert: RowConservationBroken
+        expr: pipeline_row_conservation_ok == 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Row conservation invariant broken (rows_in != total_rows_out)"
+          description: "Investigate consumer metrics immediately for silent data loss."

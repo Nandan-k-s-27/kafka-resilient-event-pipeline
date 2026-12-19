@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.local_broker/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.jsonl
+!examples/sample_orders.jsonl
+logs/
+.env

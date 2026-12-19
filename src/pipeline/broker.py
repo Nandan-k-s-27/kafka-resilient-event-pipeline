@@ -1,0 +1,613 @@
+"""Dual-mode partitioned event broker (Kafka KRaft + disk-backed 3-partition WAL).
+
+Provides a unified Topic/Partition/Offset abstraction for:
+1. Live Apache Kafka (KRaft mode, 3 partitions) via `confluent-kafka`.
+2. Local disk-backed 3-partition append-only WAL logs with atomic manual offset
+   commits, supporting multi-process hard-kill crash & replay chaos tests
+   without requiring a live Docker daemon.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Protocol
+
+
+@dataclass(frozen=True)
+class BrokerMessage:
+    topic: str
+    partition: int
+    offset: int
+    key: str | None
+    value_bytes: bytes
+    timestamp_ms: int
+
+
+class BrokerClient(Protocol):
+    def ensure_topic(self, topic: str, partitions: int = 3) -> None: ...
+    def produce(
+        self,
+        topic: str,
+        key: str | None,
+        value_bytes: bytes,
+        partition: int | None = None,
+    ) -> tuple[int, int]: ...
+    def flush(self) -> None: ...
+    def poll_batch(
+        self,
+        topic: str,
+        group_id: str,
+        max_messages: int = 500,
+        timeout_s: float = 0.05,
+    ) -> list[BrokerMessage]: ...
+    def commit_offsets(self, topic: str, group_id: str, offsets: dict[int, int]) -> None: ...
+    def get_lag(self, topic: str, group_id: str) -> dict[int, int]: ...
+    def read_all_messages(self, topic: str) -> list[BrokerMessage]: ...
+    def seek_offsets(self, topic: str, group_id: str, offsets: dict[int, int]) -> None: ...
+    def close(self) -> None: ...
+
+
+def stable_partition(key: str | None, num_partitions: int = 3) -> int:
+    if not key:
+        return 0
+    digest = hashlib.md5(key.encode("utf-8"), usedforsecurity=False).digest()
+    return int.from_bytes(digest[:4], "big") % num_partitions
+
+
+def _atomic_write_text(path: Path, text: str, max_retries: int = 5) -> None:
+    """Atomically replace file contents (handles transient Windows sharing locks)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+    tmp.write_text(text, encoding="utf-8")
+    for attempt in range(max_retries):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if attempt == max_retries - 1:
+                tmp.unlink(missing_ok=True)
+                raise
+            time.sleep(0.01 * (attempt + 1))
+
+
+class LocalPartitionedBroker:
+    """Thread-safe 3-partition append-only WAL broker with O(1) cached offsets.
+
+    Caches `(file_size, line_count)` for appends and `(offset, byte_pos)` hints
+    for polling; automatically invalidates caches when another process writes
+    to or rewrites a partition log.
+    """
+
+    def __init__(
+        self,
+        root_dir: Path,
+        num_partitions: int = 3,
+        create_if_missing: bool = True,
+    ) -> None:
+        self.root_dir = Path(root_dir)
+        self.num_partitions = num_partitions
+        self._lock = threading.RLock()
+        self._hwm_cache: dict[tuple[str, int], tuple[int, int]] = {}
+        self._poll_cursor: dict[tuple[str, str, int], tuple[int, int]] = {}
+        if create_if_missing:
+            self.root_dir.mkdir(parents=True, exist_ok=True)
+            (self.root_dir / "_offsets").mkdir(parents=True, exist_ok=True)
+
+    def exists(self) -> bool:
+        return self.root_dir.exists()
+
+    def _partition_path(self, topic: str, partition: int) -> Path:
+        return self.root_dir / topic / f"partition-{partition}.jsonl"
+
+    def _offset_path(self, group_id: str, topic: str, partition: int, create: bool = True) -> Path:
+        d = self.root_dir / "_offsets" / group_id
+        if create:
+            d.mkdir(parents=True, exist_ok=True)
+        return d / f"{topic}_p{partition}.offset"
+
+    def _validate_partition(self, partition: int) -> None:
+        if partition < 0 or partition >= self.num_partitions:
+            raise ValueError(f"Partition {partition} out of range [0, {self.num_partitions - 1}]")
+
+    def ensure_topic(self, topic: str, partitions: int = 3) -> None:
+        with self._lock:
+            tdir = self.root_dir / topic
+            tdir.mkdir(parents=True, exist_ok=True)
+            for p in range(max(partitions, self.num_partitions)):
+                pp = self._partition_path(topic, p)
+                if not pp.exists():
+                    pp.touch()
+
+    def _get_hwm_and_size(self, topic: str, partition: int) -> tuple[int, int]:
+        pp = self._partition_path(topic, partition)
+        if not pp.exists():
+            return 0, 0
+        size = pp.stat().st_size
+        cached = self._hwm_cache.get((topic, partition))
+        if cached is not None and cached[0] == size:
+            return cached[1], size
+
+        with pp.open("rb") as f:
+            count = sum(1 for _ in f)
+        self._hwm_cache[(topic, partition)] = (size, count)
+        return count, size
+
+    def produce(
+        self,
+        topic: str,
+        key: str | None,
+        value_bytes: bytes,
+        partition: int | None = None,
+    ) -> tuple[int, int]:
+        with self._lock:
+            self.ensure_topic(topic, self.num_partitions)
+            p = partition if partition is not None else stable_partition(key, self.num_partitions)
+            self._validate_partition(p)
+            pp = self._partition_path(topic, p)
+
+            offset, size_before = self._get_hwm_and_size(topic, p)
+            record = {
+                "offset": offset,
+                "ts_ms": int(time.time() * 1000),
+                "key": key,
+                "b64": base64.b64encode(value_bytes).decode("ascii"),
+            }
+            line = (json.dumps(record, separators=(",", ":")) + "\n").encode("utf-8")
+            with pp.open("ab") as f:
+                f.write(line)
+                f.flush()
+            self._hwm_cache[(topic, p)] = (size_before + len(line), offset + 1)
+            return p, offset
+
+    def produce_batch(
+        self,
+        topic: str,
+        items: list[tuple[str | None, bytes]],
+    ) -> list[tuple[int, int]]:
+        """Thread-safe high-throughput batched append across partitions."""
+        if not items:
+            return []
+        with self._lock:
+            self.ensure_topic(topic, self.num_partitions)
+            grouped: dict[int, list[tuple[int, str | None, bytes]]] = {
+                p: [] for p in range(self.num_partitions)
+            }
+            for idx, (key, val) in enumerate(items):
+                grouped[stable_partition(key, self.num_partitions)].append((idx, key, val))
+
+            results: list[tuple[int, int]] = [(0, 0)] * len(items)
+            now_ms = int(time.time() * 1000)
+            for p, bucket in grouped.items():
+                if not bucket:
+                    continue
+                pp = self._partition_path(topic, p)
+                offset, size_before = self._get_hwm_and_size(topic, p)
+                chunks: list[bytes] = []
+                for orig_idx, key, val in bucket:
+                    rec = {
+                        "offset": offset,
+                        "ts_ms": now_ms,
+                        "key": key,
+                        "b64": base64.b64encode(val).decode("ascii"),
+                    }
+                    chunks.append((json.dumps(rec, separators=(",", ":")) + "\n").encode("utf-8"))
+                    results[orig_idx] = (p, offset)
+                    offset += 1
+                payload = b"".join(chunks)
+                with pp.open("ab") as f:
+                    f.write(payload)
+                    f.flush()
+                self._hwm_cache[(topic, p)] = (size_before + len(payload), offset)
+            return results
+
+    def flush(self) -> None:
+        return None
+
+    def _read_committed_offset(
+        self,
+        group_id: str,
+        topic: str,
+        partition: int,
+        create_dir: bool = True,
+    ) -> int:
+        op = self._offset_path(group_id, topic, partition, create=create_dir)
+        if not op.exists():
+            return 0
+        txt = op.read_text(encoding="utf-8").strip()
+        return int(txt) if txt else 0
+
+    def commit_offsets(self, topic: str, group_id: str, offsets: dict[int, int]) -> None:
+        """Commit next-to-read offset per partition atomically via temp file replace."""
+        with self._lock:
+            for p, next_offset in offsets.items():
+                self._validate_partition(p)
+                if next_offset < 0:
+                    raise ValueError(f"Offset cannot be negative: {next_offset}")
+                op = self._offset_path(group_id, topic, p, create=True)
+                _atomic_write_text(op, str(next_offset))
+
+    def seek_offsets(self, topic: str, group_id: str, offsets: dict[int, int]) -> None:
+        """Reset consumer group offset cursor for explicit replay/backfill."""
+        with self._lock:
+            for p, target_offset in offsets.items():
+                self._validate_partition(p)
+                if target_offset < 0:
+                    raise ValueError(f"Target offset cannot be negative: {target_offset}")
+                op = self._offset_path(group_id, topic, p, create=True)
+                _atomic_write_text(op, str(target_offset))
+                self._poll_cursor.pop((group_id, topic, p), None)
+
+    def _read_partition_slice(
+        self,
+        group_id: str,
+        topic: str,
+        partition: int,
+        committed: int,
+        limit: int,
+    ) -> list[BrokerMessage]:
+        if limit <= 0:
+            return []
+        pp = self._partition_path(topic, partition)
+        if not pp.exists():
+            return []
+
+        file_size = pp.stat().st_size
+        cursor = self._poll_cursor.get((group_id, topic, partition))
+        start_offset = 0
+        start_byte = 0
+        if cursor is not None and cursor[0] == committed and cursor[1] <= file_size:
+            start_offset, start_byte = cursor
+
+        msgs: list[BrokerMessage] = []
+        with pp.open("rb") as f:
+            if start_byte > 0:
+                f.seek(start_byte)
+            current_offset = start_offset
+            pos = start_byte
+            while len(msgs) < limit:
+                line_start = pos
+                raw_line = f.readline()
+                if not raw_line:
+                    break
+                pos += len(raw_line)
+                if current_offset < committed:
+                    current_offset += 1
+                    continue
+                stripped = raw_line.strip()
+                if not stripped:
+                    current_offset += 1
+                    continue
+                try:
+                    rec = json.loads(stripped)
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise RuntimeError(
+                        f"Corrupt WAL frame in {pp} at offset {current_offset} (byte {line_start}): {exc}"
+                    ) from exc
+                msgs.append(
+                    BrokerMessage(
+                        topic=topic,
+                        partition=partition,
+                        offset=int(rec["offset"]),
+                        key=rec.get("key"),
+                        value_bytes=base64.b64decode(rec["b64"]),
+                        timestamp_ms=int(rec["ts_ms"]),
+                    )
+                )
+                current_offset += 1
+
+        if msgs:
+            self._poll_cursor[(group_id, topic, partition)] = (current_offset, pos)
+        return msgs
+
+    def poll_batch(
+        self,
+        topic: str,
+        group_id: str,
+        max_messages: int = 500,
+        timeout_s: float = 0.05,
+    ) -> list[BrokerMessage]:
+        """Fair, work-conserving multi-partition poll with exact batch fill.
+
+        Pass 1 distributes `max_messages` evenly with remainder (e.g. 500 ->
+        167, 167, 166). Pass 2 fills any remaining budget from partitions that
+        still have backlog so skewed partitions never starve consumer capacity.
+        """
+        with self._lock:
+            self.ensure_topic(topic, self.num_partitions)
+            base_quota, remainder = divmod(max_messages, self.num_partitions)
+            quotas = [base_quota + (1 if p < remainder else 0) for p in range(self.num_partitions)]
+
+            batch: list[BrokerMessage] = []
+            part_end_offsets: dict[int, int] = {}
+            saturated_partitions: set[int] = set()
+
+            for p in range(self.num_partitions):
+                committed = self._read_committed_offset(group_id, topic, p)
+                sliced = self._read_partition_slice(group_id, topic, p, committed, quotas[p])
+                batch.extend(sliced)
+                part_end_offsets[p] = committed + len(sliced)
+                if len(sliced) == quotas[p] and quotas[p] > 0:
+                    saturated_partitions.add(p)
+
+            remaining = max_messages - len(batch)
+            if remaining > 0 and saturated_partitions:
+                for p in sorted(saturated_partitions):
+                    if remaining <= 0:
+                        break
+                    extra = self._read_partition_slice(
+                        group_id, topic, p, part_end_offsets[p], remaining
+                    )
+                    batch.extend(extra)
+                    part_end_offsets[p] += len(extra)
+                    remaining -= len(extra)
+
+            # Reset poll cursor back to committed offset? No: cursor tracks end of last read
+            # and falls back automatically if caller did NOT commit and polls again.
+            if batch:
+                return batch
+
+        if timeout_s > 0:
+            time.sleep(timeout_s)
+        return []
+
+    def get_lag(
+        self,
+        topic: str,
+        group_id: str,
+        create_missing: bool = True,
+    ) -> dict[int, int]:
+        with self._lock:
+            if create_missing:
+                self.ensure_topic(topic, self.num_partitions)
+            lag: dict[int, int] = {}
+            for p in range(self.num_partitions):
+                hwm, _ = self._get_hwm_and_size(topic, p)
+                committed = self._read_committed_offset(
+                    group_id, topic, p, create_dir=create_missing
+                )
+                lag[p] = max(0, hwm - committed)
+            return lag
+
+    def read_all_messages(
+        self,
+        topic: str,
+        create_missing: bool = True,
+    ) -> list[BrokerMessage]:
+        """Read entire topic across all partitions ordered by partition and offset."""
+        with self._lock:
+            if create_missing:
+                self.ensure_topic(topic, self.num_partitions)
+            out: list[BrokerMessage] = []
+            for p in range(self.num_partitions):
+                pp = self._partition_path(topic, p)
+                if not pp.exists():
+                    continue
+                with pp.open("r", encoding="utf-8") as f:
+                    for line in f:
+                        if not line.strip():
+                            continue
+                        rec = json.loads(line)
+                        out.append(
+                            BrokerMessage(
+                                topic=topic,
+                                partition=p,
+                                offset=int(rec["offset"]),
+                                key=rec.get("key"),
+                                value_bytes=base64.b64decode(rec["b64"]),
+                                timestamp_ms=int(rec["ts_ms"]),
+                            )
+                        )
+            return out
+
+    def close(self) -> None:
+        return None
+
+
+class KafkaKRaftBroker:
+    """Live Apache Kafka (KRaft) adapter using confluent-kafka with manual offset commit."""
+
+    def __init__(self, bootstrap_servers: str) -> None:
+        from confluent_kafka import Producer
+
+        self.bootstrap_servers = bootstrap_servers
+        self._delivery_errors: list[str] = []
+        self._producer = Producer(
+            {
+                "bootstrap.servers": bootstrap_servers,
+                "acks": "all",
+                "enable.idempotence": True,
+                "linger.ms": 5,
+                "batch.num.messages": 1000,
+                "retries": 5,
+                "compression.type": "lz4",
+            }
+        )
+        self._consumers: dict[tuple[str, str], object] = {}
+
+    def _on_delivery(self, err: object, msg: object) -> None:
+        if err is not None:
+            self._delivery_errors.append(f"Delivery failed for {msg}: {err}")
+
+    def ensure_topic(self, topic: str, partitions: int = 3) -> None:
+        from confluent_kafka.admin import AdminClient, NewTopic
+
+        admin = AdminClient({"bootstrap.servers": self.bootstrap_servers})
+        md = admin.list_topics(timeout=5)
+        if topic not in md.topics:
+            fs = admin.create_topics(
+                [NewTopic(topic, num_partitions=partitions, replication_factor=1)]
+            )
+            for f in fs.values():
+                f.result()
+
+    def produce(
+        self,
+        topic: str,
+        key: str | None,
+        value_bytes: bytes,
+        partition: int | None = None,
+    ) -> tuple[int, int]:
+        kwargs: dict[str, object] = {
+            "key": key.encode("utf-8") if key else None,
+            "value": value_bytes,
+            "on_delivery": self._on_delivery,
+        }
+        if partition is not None:
+            kwargs["partition"] = partition
+        self._producer.produce(topic, **kwargs)
+        self._producer.poll(0)
+        return (partition if partition is not None else -1, -1)
+
+    def flush(self) -> None:
+        remaining = self._producer.flush(10)
+        if remaining > 0:
+            raise RuntimeError(f"Kafka flush timed out with {remaining} undelivered messages")
+        if self._delivery_errors:
+            errors = list(self._delivery_errors)
+            self._delivery_errors.clear()
+            raise RuntimeError(f"Kafka delivery errors: {errors[:5]}")
+
+    def _get_consumer(self, topic: str, group_id: str):
+        from confluent_kafka import Consumer
+
+        ck = (topic, group_id)
+        if ck not in self._consumers:
+            c = Consumer(
+                {
+                    "bootstrap.servers": self.bootstrap_servers,
+                    "group.id": group_id,
+                    "enable.auto.commit": False,
+                    "auto.offset.reset": "earliest",
+                    "enable.partition.eof": False,
+                    "session.timeout.ms": 15000,
+                }
+            )
+            c.subscribe([topic])
+            self._consumers[ck] = c
+        return self._consumers[ck]
+
+    def poll_batch(
+        self,
+        topic: str,
+        group_id: str,
+        max_messages: int = 500,
+        timeout_s: float = 0.2,
+    ) -> list[BrokerMessage]:
+        consumer = self._get_consumer(topic, group_id)
+        msgs = consumer.consume(num_messages=max_messages, timeout=timeout_s)
+        out: list[BrokerMessage] = []
+        for m in msgs:
+            if m is None:
+                continue
+            err = m.error()
+            if err is not None:
+                raise RuntimeError(f"Kafka consumer error on {topic}: {err}")
+            _, ts_ms = m.timestamp()
+            out.append(
+                BrokerMessage(
+                    topic=m.topic(),
+                    partition=m.partition(),
+                    offset=m.offset(),
+                    key=m.key().decode("utf-8") if m.key() else None,
+                    value_bytes=m.value(),
+                    timestamp_ms=ts_ms,
+                )
+            )
+        return out
+
+    def commit_offsets(self, topic: str, group_id: str, offsets: dict[int, int]) -> None:
+        from confluent_kafka import TopicPartition
+
+        consumer = self._get_consumer(topic, group_id)
+        tps = [TopicPartition(topic, p, off) for p, off in offsets.items()]
+        consumer.commit(offsets=tps, asynchronous=False)
+
+    def seek_offsets(self, topic: str, group_id: str, offsets: dict[int, int]) -> None:
+        from confluent_kafka import TopicPartition
+
+        consumer = self._get_consumer(topic, group_id)
+        tps = [TopicPartition(topic, p, off) for p, off in offsets.items()]
+        consumer.commit(offsets=tps, asynchronous=False)
+        for tp in tps:
+            consumer.seek(tp)
+
+    def get_lag(self, topic: str, group_id: str) -> dict[int, int]:
+        from confluent_kafka import TopicPartition
+
+        consumer = self._get_consumer(topic, group_id)
+        lag: dict[int, int] = {}
+        md = consumer.list_topics(topic, timeout=5)
+        if topic not in md.topics:
+            return {}
+        for p in sorted(md.topics[topic].partitions):
+            tp = TopicPartition(topic, p)
+            low, high = consumer.get_watermark_offsets(tp, timeout=5)
+            committed = consumer.committed([tp], timeout=5)[0].offset
+            effective = max(low, committed) if committed >= 0 else low
+            lag[p] = max(0, high - effective)
+        return lag
+
+    def read_all_messages(self, topic: str, timeout_s: float = 1.0) -> list[BrokerMessage]:
+        """Read all retained messages across partitions using an ephemeral inspector group."""
+        from confluent_kafka import Consumer, TopicPartition
+
+        inspector = Consumer(
+            {
+                "bootstrap.servers": self.bootstrap_servers,
+                "group.id": f"inspector-{os.getpid()}-{int(time.time() * 1000)}",
+                "enable.auto.commit": False,
+                "auto.offset.reset": "earliest",
+            }
+        )
+        out: list[BrokerMessage] = []
+        try:
+            md = inspector.list_topics(topic, timeout=5)
+            if topic not in md.topics:
+                return []
+            tps = []
+            highs: dict[int, int] = {}
+            for p in sorted(md.topics[topic].partitions):
+                low, high = inspector.get_watermark_offsets(TopicPartition(topic, p), timeout=5)
+                if high > low:
+                    tps.append(TopicPartition(topic, p, low))
+                    highs[p] = high
+            if not tps:
+                return []
+            inspector.assign(tps)
+            done: set[int] = set()
+            while len(done) < len(tps):
+                batch = inspector.consume(num_messages=500, timeout=timeout_s)
+                if not batch:
+                    break
+                for m in batch:
+                    if m is None or m.error():
+                        continue
+                    _, ts_ms = m.timestamp()
+                    out.append(
+                        BrokerMessage(
+                            topic=m.topic(),
+                            partition=m.partition(),
+                            offset=m.offset(),
+                            key=m.key().decode("utf-8") if m.key() else None,
+                            value_bytes=m.value(),
+                            timestamp_ms=ts_ms,
+                        )
+                    )
+                    if m.offset() + 1 >= highs[m.partition()]:
+                        done.add(m.partition())
+        finally:
+            inspector.close()
+        return out
+
+    def close(self) -> None:
+        self.flush()
+        for consumer in self._consumers.values():
+            consumer.close()
+        self._consumers.clear()

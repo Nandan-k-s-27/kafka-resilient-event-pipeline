@@ -1,0 +1,85 @@
+name: Schema Compatibility & Pipeline CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  schema-compatibility-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install fastavro jsonschema pydantic prometheus-client pyyaml typer rich pytest requests
+
+      - name: Parse every Avro schema with fastavro
+        run: |
+          python -c "
+          import glob, json, fastavro
+          for p in sorted(glob.glob('schemas/*.avsc')):
+              with open(p, encoding='utf-8') as f:
+                  fastavro.parse_schema(json.load(f))
+              print('PARSED OK:', p)
+          "
+
+      - name: Enforce BACKWARD compatibility for compatible evolution (must PASS)
+        run: |
+          python scripts/check_schema_compatibility.py \
+            --baseline schemas/order_event_v1.avsc \
+            --candidate schemas/order_event_v2_compatible.avsc \
+            --compatibility BACKWARD
+
+      - name: Enforce BACKWARD_TRANSITIVE compatibility (must PASS for v1 + v2 -> v2)
+        run: |
+          python scripts/check_schema_compatibility.py \
+            --baseline schemas/order_event_v1.avsc \
+            --baseline schemas/order_event_v2_compatible.avsc \
+            --candidate schemas/order_event_v2_compatible.avsc \
+            --compatibility BACKWARD_TRANSITIVE
+
+      - name: Verify breaking schema change is REJECTED before merge (must FAIL with exit 1)
+        run: |
+          if python scripts/check_schema_compatibility.py \
+            --baseline schemas/order_event_v1.avsc \
+            --candidate schemas/order_event_v2_breaking.avsc \
+            --compatibility BACKWARD; then
+            echo "ERROR: Breaking schema was not rejected!"
+            exit 1
+          else
+            echo "SUCCESS: Breaking schema change rejected cleanly before merge."
+          fi
+
+      - name: Gate PR edits to baseline order_event_v1.avsc against main
+        if: github.event_name == 'pull_request'
+        run: |
+          if git show origin/main:schemas/order_event_v1.avsc > /tmp/baseline_v1.avsc 2>/dev/null; then
+            python scripts/check_schema_compatibility.py \
+              --baseline /tmp/baseline_v1.avsc \
+              --candidate schemas/order_event_v1.avsc \
+              --compatibility BACKWARD
+          fi
+
+      - name: Validate docker-compose.yml and Prometheus config YAML
+        run: |
+          python -c "
+          import yaml
+          for path in ('docker-compose.yml', 'monitoring/prometheus.yml', 'monitoring/alerts.yml'):
+              with open(path, encoding='utf-8') as f:
+                  yaml.safe_load(f)
+              print('YAML OK:', path)
+          "
+
+      - name: Run unit & chaos verification tests
+        run: pytest

@@ -1,0 +1,19 @@
+{
+  "type": "record",
+  "name": "OrderLifecycleEvent",
+  "namespace": "com.commerce.events.v1",
+  "doc": "BACKWARD-compatible schema evolution: adds nullable payment_method and region with defaults",
+  "fields": [
+    { "name": "event_id", "type": "string" },
+    { "name": "event_type", "type": "string" },
+    { "name": "order_id", "type": "string" },
+    { "name": "customer_id", "type": "string" },
+    { "name": "amount_cents", "type": "long" },
+    { "name": "currency", "type": "string" },
+    { "name": "event_ts", "type": "string" },
+    { "name": "produced_at", "type": "string" },
+    { "name": "schema_version", "type": "int", "default": 2 },
+    { "name": "payment_method", "type": ["null", "string"], "default": null },
+    { "name": "region", "type": "string", "default": "ap-south-1" }
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "type": "record",
+  "name": "OrderLifecycleEvent",
+  "namespace": "com.commerce.events.v1",
+  "doc": "BREAKING schema change used to test CI gate rejection: adds required field without default and narrows/changes amount_cents type",
+  "fields": [
+    { "name": "event_id", "type": "string" },
+    { "name": "event_type", "type": "string" },
+    { "name": "order_id", "type": "string" },
+    { "name": "customer_id", "type": "string" },
+    { "name": "amount_cents", "type": "string" },
+    { "name": "currency", "type": "string" },
+    { "name": "event_ts", "type": "string" },
+    { "name": "produced_at", "type": "string" },
+    { "name": "merchant_tax_id", "type": "string" }
+  ]
+}
