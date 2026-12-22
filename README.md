@@ -28,7 +28,7 @@ flowchart LR
 | :--- | :--- | :--- |
 | KRaft Cluster & Stack | [`docker-compose.yml`](docker-compose.yml) | Kafka KRaft (3 partitions), Schema Registry (`BACKWARD`), Postgres 16 (named volume), Prometheus + alert rules |
 | Avro Schemas | [`schemas/`](schemas/) | `order_event_v1.avsc`, compatible `v2` (nullable default + region), breaking `v2` (type change + required field) |
-| Schema CI Gate | [`.github/workflows/schema_ci.yml`](.github/workflows/schema_ci.yml) | Parses all `.avsc` with `fastavro`, checks `BACKWARD` & `BACKWARD_TRANSITIVE`, gates PR edits against `main`, validates YAML, runs `pytest` |
+| Schema CI Gate | [`.github/workflows/schema_ci.yml`](.github/workflows/schema_ci.yml) | Parses all `.avsc` with `fastavro`, checks `BACKWARD` & `BACKWARD_TRANSITIVE`, gates PR edits against `main`, validates YAML, runs `pytest` against a PostgreSQL 16 service |
 | Schema Registrar | [`scripts/register_schemas.py`](scripts/register_schemas.py) | Sets subject compatibility and registers Avro schema on live Confluent Schema Registry |
 | Dual-Mode Broker | [`src/pipeline/broker.py`](src/pipeline/broker.py) | Live `KafkaKRaftBroker` (`confluent-kafka`, `acks=all`, idempotent producer, delivery error checks) + thread-safe `LocalPartitionedBroker` (3-partition WAL, fair work-conserving polling, O(1) offset caching) |
 | Event Contracts | [`src/pipeline/models.py`](src/pipeline/models.py) | Strict `OrderEvent` validation (rejects `bool`/coerced ints, blank IDs, non-alpha currencies, naive timestamps), deterministic `make_dlq_id`, fixed-width UTC helpers |
@@ -69,6 +69,11 @@ This pipeline implements **at-least-once consumption + idempotent `MERGE` sinks*
 - **Aged DLQ backfill past watermark**: Replayed payloads carry `_dlq_replay_id` so the consumer allows deliberate backfill into `processed_events` while still enforcing validation and idempotent `MERGE`.
 - **Skewed partitions & read-only monitoring**: `poll_batch` distributes quota remainders fairly and is work-conserving across skewed partitions; `freshness_check.py` opens SQLite in read-only URI mode and never creates missing files.
 - **Schema evolution corner cases**: Validator checks fullnames (namespace + name), field aliases, nested records, enum symbol removal, fixed sizes, primitive promotions, union branch defaults (first-branch rule!), `BACKWARD_TRANSITIVE`, and uses `fastavro.parse_schema` when installed.
+- **Unstorable poison pills**: Out-of-range integers and timestamps, oversized or NUL/surrogate-containing strings, deeply nested JSON and Kafka tombstones go to the DLQ instead of crash-looping the consumer.
+- **Redelivery is not lateness**: An already-processed event redelivered after a crash or `seek` counts as a duplicate, even though the persisted watermark has moved past it.
+- **Torn writes & multi-process appends (local WAL)**: Writers take a per-partition file lock and trim a half-written tail; readers ignore it.
+- **Confirmed replay**: A DLQ record is marked `REPLAYED` only after the broker confirms delivery.
+- **Live gauges**: A long-running consumer refreshes lag every 5s and reports freshness staleness, so the Prometheus alerts can fire. `Ctrl+C`/`SIGTERM` finishes the in-flight batch and exits.
 - **Bounded memory metrics**: Latency percentile tracking uses a bounded `deque(maxlen=50_000)` to prevent unbounded RAM growth in long-running consumers.
 
 ---
@@ -119,16 +124,18 @@ This pipeline implements **at-least-once consumption + idempotent `MERGE` sinks*
 # 4. Run all 4 chaos benchmarks -> regenerates CHAOS_LOG.md
 .venv/Scripts/python.exe scripts/run_chaos_suite.py
 
-# 5. Check freshness SLA & run full test suite (15 tests)
+# 5. Check freshness SLA & run the test suite (install first: pip install -e ".[dev]")
 .venv/Scripts/python.exe src/monitoring/freshness_check.py \
   --broker-dir .local_broker/chaos_runs/chaos4_10x_burst/broker \
   --db-path .local_broker/chaos_runs/chaos4_10x_burst/events_sink.db
 .venv/Scripts/python.exe -m pytest
+# PostgreSQL sink tests are skipped unless you point them at a DISPOSABLE database (they truncate it):
+#   PIPELINE_TEST_PG_DSN="postgresql://user:password@localhost:5432/scratch_db"
 ```
 
 ### Live Docker KRaft Cluster (Kafka + Schema Registry + Postgres 16 + Prometheus)
 ```bash
-# Requires optional live drivers: pip install ".[dev]" confluent-kafka fastavro "psycopg[binary]"
+# Install the project and its drivers: pip install -e ".[dev]"
 docker compose up -d
 python scripts/register_schemas.py --registry-url http://localhost:8081 --subject orders.events.v1-value
 python src/cli/pipeline_cli.py produce --mode kafka --bootstrap-servers localhost:9092 --total-events 5000 --rate-eps 500

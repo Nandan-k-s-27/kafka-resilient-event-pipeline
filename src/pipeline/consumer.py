@@ -25,9 +25,11 @@ from pipeline.sink import SinkBackend
 def _is_transient_sink_error(exc: Exception) -> bool:
     if isinstance(exc, (sqlite3.OperationalError, TimeoutError, ConnectionError, OSError)):
         return True
-    mod = type(exc).__module__
-    name = type(exc).__name__
-    return "psycopg" in mod and name in {"OperationalError", "InterfaceError"}
+    # Walk the MRO: deadlocks and serialization failures subclass OperationalError
+    return any(
+        cls.__module__.startswith("psycopg") and cls.__name__ in {"OperationalError", "InterfaceError"}
+        for cls in type(exc).__mro__
+    )
 
 
 class ResilientOrderConsumer:
@@ -84,7 +86,7 @@ class ResilientOrderConsumer:
             obj = json.loads(decoded_str)
             if not isinstance(obj, dict):
                 raise ValueError("Payload root is not a JSON object")
-        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        except (ValueError, RecursionError) as exc:
             return (
                 None,
                 None,
@@ -284,15 +286,15 @@ class ResilientOrderConsumer:
             latency_ms = max(0.01, (commit_done_dt - row["_produced_dt"]).total_seconds() * 1000.0)
             self.metrics.record_latency(latency_ms)
 
-        # Update conservation counters atomically per committed batch
-        self.metrics.rows_in += len(messages)
-        self.metrics.rows_inserted += commit_res.merge_stats.inserted
-        self.metrics.rows_updated += commit_res.merge_stats.updated
-        self.metrics.duplicates_deduped += (
-            commit_res.merge_stats.duplicates + commit_res.late_duplicates_deduped
+        # Update conservation counters atomically so a scrape never sees a half-counted batch
+        self.metrics.record_batch(
+            rows_in=len(messages),
+            inserted=commit_res.merge_stats.inserted,
+            updated=commit_res.merge_stats.updated,
+            duplicates=commit_res.merge_stats.duplicates + commit_res.late_duplicates_deduped,
+            late=len(commit_res.newly_quarantined_ids),
+            dlq=len(dlq_envelopes),
         )
-        self.metrics.late_quarantined += len(commit_res.newly_quarantined_ids)
-        self.metrics.dlq_routed += len(dlq_envelopes)
 
         # Chaos hooks: simulate crash/SIGKILL AFTER durable DB write, BEFORE offset commit!
         if hard_kill_after_db_write:
@@ -348,10 +350,19 @@ class ResilientOrderConsumer:
         stop_event: threading.Event,
         drain_after_stop: bool = True,
         poll_timeout_s: float = 0.02,
+        lag_refresh_s: float = 5.0,
     ) -> PipelineMetrics:
         """Continuously consume alongside a live producer until stop_event is set."""
         self.metrics.started_at_epoch = time.perf_counter()
+        # Freshness is measured from startup until the first write, so a silent topic still alerts
+        self.metrics.mark_sink_write()
+        next_lag_refresh = 0.0
         while not stop_event.is_set():
+            if time.monotonic() >= next_lag_refresh:
+                # Keeps the Prometheus lag and throughput gauges live, not just set at shutdown
+                self.metrics.partition_lag = self.broker.get_lag(self.topic, self.group_id)
+                self.metrics.finished_at_epoch = time.perf_counter()
+                next_lag_refresh = time.monotonic() + lag_refresh_s
             msgs = self.broker.poll_batch(
                 self.topic, self.group_id, max_messages=self.batch_size, timeout_s=poll_timeout_s
             )

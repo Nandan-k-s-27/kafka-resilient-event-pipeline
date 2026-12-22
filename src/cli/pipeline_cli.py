@@ -5,6 +5,7 @@ in either local WAL mode or live Docker Kafka KRaft + PostgreSQL 16 mode.
 from __future__ import annotations
 
 import json
+import signal
 import sys
 import threading
 from pathlib import Path
@@ -108,10 +109,10 @@ def consume(
             consumer.drain_all()
         else:
             stop = threading.Event()
-            try:
-                consumer.run_until_stopped(stop)
-            except KeyboardInterrupt:
-                stop.set()
+            # Finish the in-flight batch and exit cleanly on Ctrl+C or `docker stop`
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                signal.signal(sig, lambda *_: stop.set())
+            consumer.run_until_stopped(stop, drain_after_stop=False)
         print(json.dumps(metrics.to_summary_dict(), indent=2))
     finally:
         if server is not None:

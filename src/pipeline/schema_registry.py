@@ -428,9 +428,12 @@ def check_live_schema_registry(
     mode: str = "BACKWARD",
 ) -> CompatibilityResult:
     """Validate candidate schema against a live Confluent Schema Registry."""
-    url = f"{registry_url.rstrip('/')}/compatibility/subjects/{subject}/versions/latest"
+    # Without a version suffix the registry checks against every version the mode requires
+    suffix = "" if mode.upper().endswith("TRANSITIVE") else "/latest"
+    url = f"{registry_url.rstrip('/')}/compatibility/subjects/{subject}/versions{suffix}"
     resp = requests.post(
         url,
+        params={"verbose": "true"},
         json={"schema": json.dumps(candidate_schema)},
         headers={"Content-Type": "application/vnd.schemaregistry.v1+json"},
         timeout=10,

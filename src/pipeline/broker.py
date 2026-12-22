@@ -15,9 +15,11 @@ import json
 import os
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import BinaryIO, Protocol
 
 
 @dataclass(frozen=True)
@@ -77,6 +79,47 @@ def _atomic_write_text(path: Path, text: str, max_retries: int = 5) -> None:
             time.sleep(0.01 * (attempt + 1))
 
 
+@contextmanager
+def _interprocess_lock(f: BinaryIO) -> Iterator[None]:
+    """Exclusive advisory lock so concurrent processes never assign the same offset."""
+    if os.name == "nt":
+        import msvcrt
+
+        f.seek(0)
+        while True:
+            try:
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                break
+            except OSError:
+                time.sleep(0.005)
+        try:
+            yield
+        finally:
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+
+
+def _truncate_torn_tail(path: Path) -> None:
+    """Drop a half-written final frame left by a killed writer. Call only under the lock."""
+    with path.open("r+b") as f:
+        size = f.seek(0, os.SEEK_END)
+        if size == 0:
+            return
+        f.seek(size - 1)
+        if f.read(1) == b"\n":
+            return
+        f.seek(0)
+        f.truncate(f.read().rfind(b"\n") + 1)
+
+
 class LocalPartitionedBroker:
     """Thread-safe 3-partition append-only WAL broker with O(1) cached offsets.
 
@@ -96,12 +139,28 @@ class LocalPartitionedBroker:
         self._lock = threading.RLock()
         self._hwm_cache: dict[tuple[str, int], tuple[int, int]] = {}
         self._poll_cursor: dict[tuple[str, str, int], tuple[int, int]] = {}
+        self._lock_files: dict[tuple[str, int], BinaryIO] = {}
         if create_if_missing:
             self.root_dir.mkdir(parents=True, exist_ok=True)
             (self.root_dir / "_offsets").mkdir(parents=True, exist_ok=True)
 
     def exists(self) -> bool:
         return self.root_dir.exists()
+
+    @contextmanager
+    def _write_locked(self, topic: str, partition: int) -> Iterator[None]:
+        """Hold the partition's cross-process lock and leave its log ending on a whole frame."""
+        key = (topic, partition)
+        pp = self._partition_path(topic, partition)
+        handle = self._lock_files.get(key)
+        if handle is None:
+            handle = self._lock_files[key] = pp.with_suffix(".lock").open("a+b")
+        with _interprocess_lock(handle):
+            cached = self._hwm_cache.get(key)
+            # An unchanged size means our own complete write is still the tail
+            if cached is None or cached[0] != pp.stat().st_size:
+                _truncate_torn_tail(pp)
+            yield
 
     def _partition_path(self, topic: str, partition: int) -> Path:
         return self.root_dir / topic / f"partition-{partition}.jsonl"
@@ -135,8 +194,14 @@ class LocalPartitionedBroker:
             return cached[1], size
 
         with pp.open("rb") as f:
-            count = sum(1 for _ in f)
-        self._hwm_cache[(topic, partition)] = (size, count)
+            # Only newline-terminated frames count; a partial tail is still being written
+            count = 0
+            last = b"\n"
+            for last in f:
+                count += last.endswith(b"\n")
+        # A cached size vouches for a clean tail (see _write_locked), so never cache a torn one
+        if last.endswith(b"\n"):
+            self._hwm_cache[(topic, partition)] = (size, count)
         return count, size
 
     def produce(
@@ -152,18 +217,19 @@ class LocalPartitionedBroker:
             self._validate_partition(p)
             pp = self._partition_path(topic, p)
 
-            offset, size_before = self._get_hwm_and_size(topic, p)
-            record = {
-                "offset": offset,
-                "ts_ms": int(time.time() * 1000),
-                "key": key,
-                "b64": base64.b64encode(value_bytes).decode("ascii"),
-            }
-            line = (json.dumps(record, separators=(",", ":")) + "\n").encode("utf-8")
-            with pp.open("ab") as f:
-                f.write(line)
-                f.flush()
-            self._hwm_cache[(topic, p)] = (size_before + len(line), offset + 1)
+            with self._write_locked(topic, p):
+                offset, size_before = self._get_hwm_and_size(topic, p)
+                record = {
+                    "offset": offset,
+                    "ts_ms": int(time.time() * 1000),
+                    "key": key,
+                    "b64": base64.b64encode(value_bytes).decode("ascii"),
+                }
+                line = (json.dumps(record, separators=(",", ":")) + "\n").encode("utf-8")
+                with pp.open("ab") as f:
+                    f.write(line)
+                    f.flush()
+                self._hwm_cache[(topic, p)] = (size_before + len(line), offset + 1)
             return p, offset
 
     def produce_batch(
@@ -188,23 +254,24 @@ class LocalPartitionedBroker:
                 if not bucket:
                     continue
                 pp = self._partition_path(topic, p)
-                offset, size_before = self._get_hwm_and_size(topic, p)
-                chunks: list[bytes] = []
-                for orig_idx, key, val in bucket:
-                    rec = {
-                        "offset": offset,
-                        "ts_ms": now_ms,
-                        "key": key,
-                        "b64": base64.b64encode(val).decode("ascii"),
-                    }
-                    chunks.append((json.dumps(rec, separators=(",", ":")) + "\n").encode("utf-8"))
-                    results[orig_idx] = (p, offset)
-                    offset += 1
-                payload = b"".join(chunks)
-                with pp.open("ab") as f:
-                    f.write(payload)
-                    f.flush()
-                self._hwm_cache[(topic, p)] = (size_before + len(payload), offset)
+                with self._write_locked(topic, p):
+                    offset, size_before = self._get_hwm_and_size(topic, p)
+                    chunks: list[bytes] = []
+                    for orig_idx, key, val in bucket:
+                        rec = {
+                            "offset": offset,
+                            "ts_ms": now_ms,
+                            "key": key,
+                            "b64": base64.b64encode(val).decode("ascii"),
+                        }
+                        chunks.append((json.dumps(rec, separators=(",", ":")) + "\n").encode("utf-8"))
+                        results[orig_idx] = (p, offset)
+                        offset += 1
+                    payload = b"".join(chunks)
+                    with pp.open("ab") as f:
+                        f.write(payload)
+                        f.flush()
+                    self._hwm_cache[(topic, p)] = (size_before + len(payload), offset)
             return results
 
     def flush(self) -> None:
@@ -274,7 +341,7 @@ class LocalPartitionedBroker:
             while len(msgs) < limit:
                 line_start = pos
                 raw_line = f.readline()
-                if not raw_line:
+                if not raw_line.endswith(b"\n"):
                     break
                 pos += len(raw_line)
                 if current_offset < committed:
@@ -389,8 +456,10 @@ class LocalPartitionedBroker:
                 pp = self._partition_path(topic, p)
                 if not pp.exists():
                     continue
-                with pp.open("r", encoding="utf-8") as f:
+                with pp.open("rb") as f:
                     for line in f:
+                        if not line.endswith(b"\n"):
+                            break
                         if not line.strip():
                             continue
                         rec = json.loads(line)
@@ -407,7 +476,10 @@ class LocalPartitionedBroker:
             return out
 
     def close(self) -> None:
-        return None
+        with self._lock:
+            for handle in self._lock_files.values():
+                handle.close()
+            self._lock_files.clear()
 
 
 class KafkaKRaftBroker:
@@ -461,7 +533,13 @@ class KafkaKRaftBroker:
         }
         if partition is not None:
             kwargs["partition"] = partition
-        self._producer.produce(topic, **kwargs)
+        while True:
+            try:
+                self._producer.produce(topic, **kwargs)
+                break
+            except BufferError:
+                # Local queue full: serve delivery callbacks to free space, then retry
+                self._producer.poll(0.1)
         self._producer.poll(0)
         return (partition if partition is not None else -1, -1)
 
@@ -508,19 +586,24 @@ class KafkaKRaftBroker:
                 continue
             err = m.error()
             if err is not None:
+                if err.retriable():
+                    continue
                 raise RuntimeError(f"Kafka consumer error on {topic}: {err}")
-            _, ts_ms = m.timestamp()
-            out.append(
-                BrokerMessage(
-                    topic=m.topic(),
-                    partition=m.partition(),
-                    offset=m.offset(),
-                    key=m.key().decode("utf-8") if m.key() else None,
-                    value_bytes=m.value(),
-                    timestamp_ms=ts_ms,
-                )
-            )
+            out.append(self._to_message(m))
         return out
+
+    @staticmethod
+    def _to_message(m) -> BrokerMessage:
+        """Never raise on record content: tombstones and binary keys must reach the DLQ path."""
+        key = m.key()
+        return BrokerMessage(
+            topic=m.topic(),
+            partition=m.partition(),
+            offset=m.offset(),
+            key=key.decode("utf-8", errors="replace") if key else None,
+            value_bytes=m.value() or b"",
+            timestamp_ms=m.timestamp()[1],
+        )
 
     def commit_offsets(self, topic: str, group_id: str, offsets: dict[int, int]) -> None:
         from confluent_kafka import TopicPartition
@@ -582,24 +665,19 @@ class KafkaKRaftBroker:
                 return []
             inspector.assign(tps)
             done: set[int] = set()
+            empty_polls = 0
             while len(done) < len(tps):
                 batch = inspector.consume(num_messages=500, timeout=timeout_s)
                 if not batch:
-                    break
+                    empty_polls += 1
+                    if empty_polls >= 5:
+                        raise RuntimeError(f"Timed out reading {topic} up to its high watermark")
+                    continue
+                empty_polls = 0
                 for m in batch:
                     if m is None or m.error():
                         continue
-                    _, ts_ms = m.timestamp()
-                    out.append(
-                        BrokerMessage(
-                            topic=m.topic(),
-                            partition=m.partition(),
-                            offset=m.offset(),
-                            key=m.key().decode("utf-8") if m.key() else None,
-                            value_bytes=m.value(),
-                            timestamp_ms=ts_ms,
-                        )
-                    )
+                    out.append(self._to_message(m))
                     if m.offset() + 1 >= highs[m.partition()]:
                         done.add(m.partition())
         finally:
@@ -607,7 +685,9 @@ class KafkaKRaftBroker:
         return out
 
     def close(self) -> None:
-        self.flush()
-        for consumer in self._consumers.values():
-            consumer.close()
-        self._consumers.clear()
+        try:
+            self.flush()
+        finally:
+            for consumer in self._consumers.values():
+                consumer.close()
+            self._consumers.clear()

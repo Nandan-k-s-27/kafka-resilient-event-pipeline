@@ -169,21 +169,27 @@ def main() -> None:
     parser.add_argument("--webhook-url", default=None)
     args = parser.parse_args()
 
-    result = evaluate_freshness(
-        broker_dir=args.broker_dir,
-        db_path=args.db_path,
-        topic=args.topic,
-        dlq_topic=args.dlq_topic,
-        group_id=args.group_id,
-        max_lag_messages=args.max_lag,
-        max_partition_lag=args.max_partition_lag,
-        max_staleness_seconds=args.max_staleness_seconds,
-        max_dlq_messages=args.max_dlq,
-        mode=args.mode,
-        bootstrap_servers=args.bootstrap_servers,
-        pg_dsn=args.pg_dsn,
-        webhook_url=args.webhook_url,
-    )
+    try:
+        result = evaluate_freshness(
+            broker_dir=args.broker_dir,
+            db_path=args.db_path,
+            topic=args.topic,
+            dlq_topic=args.dlq_topic,
+            group_id=args.group_id,
+            max_lag_messages=args.max_lag,
+            max_partition_lag=args.max_partition_lag,
+            max_staleness_seconds=args.max_staleness_seconds,
+            max_dlq_messages=args.max_dlq,
+            mode=args.mode,
+            bootstrap_servers=args.bootstrap_servers,
+            pg_dsn=args.pg_dsn,
+            webhook_url=args.webhook_url,
+        )
+    except Exception as exc:
+        # An unreachable broker or database is an SLA breach (exit 2), not a monitor crash
+        result = {"status": "ALERT", "alert_reasons": [f"CHECK_FAILED: {type(exc).__name__}: {exc}"]}
+        if args.webhook_url:
+            _emit_webhook_alert(args.webhook_url, result)
     print(json.dumps(result, indent=2))
     if result["status"] != "OK":
         raise SystemExit(2)

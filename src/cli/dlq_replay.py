@@ -45,6 +45,14 @@ def _open_sink(pg_dsn: str | None, db_path: Path, read_only: bool = False) -> Si
     return SqliteMergeSink(db_path, read_only=read_only)
 
 
+def _parse_envelope(value: bytes) -> DeadLetterEnvelope | None:
+    """Return None for a foreign or corrupt DLQ record instead of aborting the whole run."""
+    try:
+        return DeadLetterEnvelope.model_validate_json(value)
+    except ValueError:
+        return None
+
+
 def repair_dlq_payload(
     envelope: DeadLetterEnvelope,
     patch_map: dict[str, dict[str, Any]] | None = None,
@@ -126,11 +134,16 @@ def replay_dlq_messages(
     skipped_already_replayed = 0
     filtered_out = 0
     considered = 0
+    invalid_envelopes = 0
+    seen: set[str] = set()
 
     for msg in dlq_msgs:
         if limit is not None and considered >= limit:
             break
-        env = DeadLetterEnvelope.model_validate_json(msg.value_bytes.decode("utf-8"))
+        env = _parse_envelope(msg.value_bytes)
+        if env is None:
+            invalid_envelopes += 1
+            continue
 
         if dlq_id_filter and env.dlq_id != dlq_id_filter:
             filtered_out += 1
@@ -138,11 +151,13 @@ def replay_dlq_messages(
         if error_code_filter and env.error_code != error_code_filter:
             filtered_out += 1
             continue
-        if env.dlq_id in already_replayed:
+        # The DLQ is at-least-once, so one dlq_id can appear twice in a single run
+        if env.dlq_id in already_replayed or env.dlq_id in seen:
             skipped_already_replayed += 1
             continue
 
         considered += 1
+        seen.add(env.dlq_id)
         fixed, reason = repair_dlq_payload(env, patch_map=patch_map) if repair else (None, "repair_disabled")
         if fixed is None:
             unrecoverable_count += 1
@@ -169,6 +184,8 @@ def replay_dlq_messages(
                 fixed["order_id"],
                 json.dumps(outbound, separators=(",", ":")).encode("utf-8"),
             )
+            # Confirm delivery BEFORE marking REPLAYED, or a failed send is skipped forever
+            broker.flush()
             sink.record_dlq_replay(
                 env.dlq_id,
                 env.original_topic,
@@ -180,9 +197,6 @@ def replay_dlq_messages(
                 target_event_id=fixed["event_id"],
             )
 
-    if not dry_run and repaired_count > 0:
-        broker.flush()
-
     return {
         "dlq_total": len(dlq_msgs),
         "considered": considered,
@@ -190,6 +204,7 @@ def replay_dlq_messages(
         "unrecoverable": unrecoverable_count,
         "skipped_already_replayed": skipped_already_replayed,
         "filtered_out": filtered_out,
+        "invalid_envelopes": invalid_envelopes,
         "dry_run": dry_run,
     }
 
@@ -232,7 +247,9 @@ def inspect(
     for m in msgs:
         if shown >= limit:
             break
-        env = DeadLetterEnvelope.model_validate_json(m.value_bytes.decode("utf-8"))
+        env = _parse_envelope(m.value_bytes)
+        if env is None:
+            continue
         if error_code and env.error_code != error_code:
             continue
         status = audit_map.get(env.dlq_id, "PENDING")

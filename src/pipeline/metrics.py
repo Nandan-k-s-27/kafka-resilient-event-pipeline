@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import threading
+import time
 from collections import deque
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -29,9 +30,34 @@ class PipelineMetrics:
     finished_at_epoch: float = 0.0
     staleness_seconds: float | None = None
     freshness_status: str = "UNKNOWN"
+    last_sink_write_epoch: float = 0.0
     latencies_ms: deque[float] = field(default_factory=lambda: deque(maxlen=DEFAULT_LATENCY_WINDOW))
     partition_lag: dict[int, int] = field(default_factory=dict)
-    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
+    _lock: threading.RLock = field(default_factory=threading.RLock, repr=False, compare=False)
+
+    def record_batch(
+        self, rows_in: int, inserted: int, updated: int, duplicates: int, late: int, dlq: int
+    ) -> None:
+        with self._lock:
+            self.rows_in += rows_in
+            self.rows_inserted += inserted
+            self.rows_updated += updated
+            self.duplicates_deduped += duplicates
+            self.late_quarantined += late
+            self.dlq_routed += dlq
+            if inserted or updated:
+                self.mark_sink_write()
+
+    def mark_sink_write(self) -> None:
+        self.last_sink_write_epoch = time.time()
+
+    def current_staleness_seconds(self) -> float | None:
+        """Computed at read time so it keeps growing even if the consumer loop stalls."""
+        if self.staleness_seconds is not None:
+            return self.staleness_seconds
+        if self.last_sink_write_epoch <= 0.0:
+            return None
+        return round(max(0.0, time.time() - self.last_sink_write_epoch), 2)
 
     def record_latency(self, value_ms: float) -> None:
         with self._lock:
@@ -67,6 +93,10 @@ class PipelineMetrics:
         return round(self.rows_in / elapsed, 2)
 
     def to_summary_dict(self) -> dict[str, Any]:
+        with self._lock:
+            return self._summary_unlocked()
+
+    def _summary_unlocked(self) -> dict[str, Any]:
         return {
             "rows_in": self.rows_in,
             "rows_inserted": self.rows_inserted,
@@ -84,7 +114,7 @@ class PipelineMetrics:
             "e2e_latency_p99_ms": self.percentile(99),
             "total_consumer_lag": sum(self.partition_lag.values()),
             "partition_lag": dict(self.partition_lag),
-            "staleness_seconds": self.staleness_seconds,
+            "staleness_seconds": self.current_staleness_seconds(),
             "freshness_status": self.freshness_status,
         }
 

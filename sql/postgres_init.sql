@@ -69,7 +69,7 @@ CREATE TABLE IF NOT EXISTS dlq_replay_audit (
 );
 
 -- Production PostgreSQL 16 batched MERGE pattern executed by PostgresMergeSink.commit_batch:
---   1. Stage deduplicated batch rows in ON COMMIT DROP temp table `tmp_processed_stage`
+--   1. Stage deduplicated batch rows in ON COMMIT DELETE ROWS temp table `tmp_processed_stage`
 --   2. Identify new vs strictly-newer vs duplicate PKs via PK index lookup (no full table scan!)
 --   3. Execute single set-based MERGE INTO processed_events AS tgt USING tmp_processed_stage AS src
 --      - WHEN MATCHED AND src.event_ts > tgt.event_ts -> update ALL mutable columns & update_count + 1

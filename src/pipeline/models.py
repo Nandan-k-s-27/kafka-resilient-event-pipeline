@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
 from typing import Literal
 
@@ -27,6 +28,12 @@ ErrorCode = Literal[
 ]
 
 
+# Sink column limits (SQLite INTEGER / Postgres BIGINT and INTEGER)
+MAX_INT64 = 2**63 - 1
+MAX_INT32 = 2**31 - 1
+UNSTORABLE_TEXT = re.compile("[\x00\ud800-\udfff]")
+
+
 def normalize_utc_dt(value: datetime | str) -> datetime:
     """Parse an ISO-8601 timestamp and normalize to timezone-aware UTC.
 
@@ -45,7 +52,10 @@ def normalize_utc_dt(value: datetime | str) -> datetime:
 
     if dt.tzinfo is None or dt.utcoffset() is None:
         raise ValueError("Timestamp must include an explicit timezone offset (e.g. 'Z' or '+00:00')")
-    return dt.astimezone(UTC)
+    try:
+        return dt.astimezone(UTC)
+    except OverflowError as exc:
+        raise ValueError(f"Timestamp out of range: {value!r}") from exc
 
 
 def normalize_utc_iso(value: datetime | str) -> str:
@@ -71,13 +81,21 @@ class OrderEvent(BaseModel):
     event_type: str
     order_id: str = Field(min_length=4, max_length=128)
     customer_id: str = Field(min_length=4, max_length=128)
-    amount_cents: int = Field(ge=0)
+    amount_cents: int = Field(ge=0, le=MAX_INT64)
     currency: str = Field(min_length=3, max_length=3)
     event_ts: datetime
     produced_at: datetime
-    schema_version: int = Field(default=1, ge=1)
-    payment_method: str | None = None
-    region: str = "ap-south-1"
+    schema_version: int = Field(default=1, ge=1, le=MAX_INT32)
+    payment_method: str | None = Field(default=None, max_length=64)
+    region: str = Field(default="ap-south-1", max_length=32)
+
+    @field_validator("*")
+    @classmethod
+    def validate_storable_text(cls, v: object) -> object:
+        # NUL and lone surrogates are legal JSON escapes that no sink can store
+        if isinstance(v, str) and UNSTORABLE_TEXT.search(v):
+            raise ValueError("Text contains NUL or unpaired surrogate characters")
+        return v
 
     @field_validator("event_id", "order_id", "customer_id", mode="before")
     @classmethod
@@ -123,7 +141,11 @@ class OrderEvent(BaseModel):
     def validate_tz_aware_utc(cls, v: object) -> datetime:
         if not isinstance(v, (str, datetime)):
             raise ValueError(f"Timestamp must be ISO-8601 string or datetime, got {type(v).__name__}")
-        return normalize_utc_dt(v)
+        dt = normalize_utc_dt(v)
+        # Far-past values overflow watermark arithmetic and are never real orders
+        if dt.year < 1970:
+            raise ValueError(f"Timestamp predates 1970: {dt.isoformat()}")
+        return dt
 
 
 class DeadLetterEnvelope(BaseModel):
@@ -136,5 +158,13 @@ class DeadLetterEnvelope(BaseModel):
     raw_payload_b64: str
     error_code: ErrorCode
     error_message: str
+
+    @field_validator("error_message")
+    @classmethod
+    def sanitize_error_message(cls, v: str) -> str:
+        # Echoed payload fragments must never make the envelope itself unwritable
+        clean = v.encode("utf-8", "replace").decode("utf-8").replace("\x00", "")
+        return clean[:2000]
+
     failed_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     retry_count: int = 0

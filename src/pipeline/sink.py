@@ -335,6 +335,7 @@ class SqliteMergeSink:
         event_ids = [r["event_id"] for r in unique_rows]
 
         existing_ids: set[str] = set()
+        processed_ts: dict[str, str] = {}
         for i in range(0, len(event_ids), 500):
             chunk = event_ids[i : i + 500]
             placeholders = ",".join("?" for _ in chunk)
@@ -343,8 +344,22 @@ class SqliteMergeSink:
                 chunk,
             ):
                 existing_ids.add(eid)
+            processed_ts.update(
+                conn.execute(
+                    f"SELECT event_id, event_ts FROM processed_events WHERE event_id IN ({placeholders})",
+                    chunk,
+                )
+            )
 
-        new_ids = [eid for eid in event_ids if eid not in existing_ids]
+        # A redelivery of an already-processed event is a duplicate, not a late arrival:
+        # after a crash or seek the persisted watermark has moved past it.
+        unique_rows = [
+            r
+            for r in unique_rows
+            if r["event_id"] not in existing_ids
+            and not (r["event_id"] in processed_ts and r["event_ts"] <= processed_ts[r["event_id"]])
+        ]
+        new_ids = [r["event_id"] for r in unique_rows]
         db_dups = len(event_ids) - len(new_ids)
 
         rows = [
@@ -574,7 +589,7 @@ class PostgresMergeSink:
         import psycopg
 
         if self._conn is None or self._conn.closed:
-            self._conn = psycopg.connect(self.dsn, autocommit=False)
+            self._conn = psycopg.connect(self.dsn, autocommit=True)
         return self._conn
 
     def close(self) -> None:
@@ -713,7 +728,22 @@ class PostgresMergeSink:
             (event_ids,),
         )
         existing_ids = {row[0] for row in cur.fetchall()}
-        new_ids = [eid for eid in event_ids if eid not in existing_ids]
+        cur.execute(
+            "SELECT event_id, event_ts FROM processed_events WHERE event_id = ANY(%s)",
+            (event_ids,),
+        )
+        processed_ts = dict(cur.fetchall())
+        # Redeliveries of already-processed events are duplicates, not late arrivals
+        unique_rows = [
+            r
+            for r in unique_rows
+            if r["event_id"] not in existing_ids
+            and not (
+                r["event_id"] in processed_ts
+                and normalize_utc_dt(r["event_ts"]) <= processed_ts[r["event_id"]]
+            )
+        ]
+        new_ids = [r["event_id"] for r in unique_rows]
         db_dups = len(event_ids) - len(new_ids)
 
         cur.executemany(
@@ -766,15 +796,10 @@ class PostgresMergeSink:
     ) -> BatchCommitResult:
         now_iso = normalize_utc_iso(datetime.now(UTC))
         conn = self._get_conn()
-        try:
-            with conn.cursor() as cur:
-                merge_stats = self._apply_merge_in_tx(cur, valid_records, now_iso)
-                new_late_ids, late_dups = self._apply_late_in_tx(cur, late_records)
-                self._apply_watermarks_in_tx(cur, group_id, topic, watermarks)
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
+        with conn.transaction(), conn.cursor() as cur:
+            merge_stats = self._apply_merge_in_tx(cur, valid_records, now_iso)
+            new_late_ids, late_dups = self._apply_late_in_tx(cur, late_records)
+            self._apply_watermarks_in_tx(cur, group_id, topic, watermarks)
         return BatchCommitResult(
             merge_stats=merge_stats,
             newly_quarantined_ids=new_late_ids,
@@ -784,25 +809,15 @@ class PostgresMergeSink:
     def merge_events(self, records: list[dict[str, Any]]) -> MergeBatchStats:
         now_iso = normalize_utc_iso(datetime.now(UTC))
         conn = self._get_conn()
-        try:
-            with conn.cursor() as cur:
-                stats = self._apply_merge_in_tx(cur, records, now_iso)
-            conn.commit()
-            return stats
-        except Exception:
-            conn.rollback()
-            raise
+        with conn.transaction(), conn.cursor() as cur:
+            stats = self._apply_merge_in_tx(cur, records, now_iso)
+        return stats
 
     def insert_late_quarantine(self, records: list[dict[str, Any]]) -> int:
         conn = self._get_conn()
-        try:
-            with conn.cursor() as cur:
-                new_ids, _ = self._apply_late_in_tx(cur, records)
-            conn.commit()
-            return len(new_ids)
-        except Exception:
-            conn.rollback()
-            raise
+        with conn.transaction(), conn.cursor() as cur:
+            new_ids, _ = self._apply_late_in_tx(cur, records)
+        return len(new_ids)
 
     def load_watermarks(self, group_id: str, topic: str) -> dict[int, datetime]:
         conn = self._get_conn()
@@ -825,26 +840,21 @@ class PostgresMergeSink:
         target_event_id: str | None = None,
     ) -> None:
         conn = self._get_conn()
-        try:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO dlq_replay_audit (
-                        dlq_id, original_topic, original_partition, original_offset,
-                        error_code, error_message, target_event_id, replay_status, replay_attempts
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 1)
-                    ON CONFLICT (dlq_id) DO UPDATE SET
-                        target_event_id = COALESCE(EXCLUDED.target_event_id, dlq_replay_audit.target_event_id),
-                        replay_status   = EXCLUDED.replay_status,
-                        replayed_at     = NOW(),
-                        replay_attempts = dlq_replay_audit.replay_attempts + 1
-                    """,
-                    (dlq_id, topic, partition, offset, error_code, error_msg, target_event_id, status),
-                )
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
+        with conn.transaction(), conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO dlq_replay_audit (
+                    dlq_id, original_topic, original_partition, original_offset,
+                    error_code, error_message, target_event_id, replay_status, replay_attempts
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 1)
+                ON CONFLICT (dlq_id) DO UPDATE SET
+                    target_event_id = COALESCE(EXCLUDED.target_event_id, dlq_replay_audit.target_event_id),
+                    replay_status   = EXCLUDED.replay_status,
+                    replayed_at     = NOW(),
+                    replay_attempts = dlq_replay_audit.replay_attempts + 1
+                """,
+                (dlq_id, topic, partition, offset, error_code, error_msg, target_event_id, status),
+            )
 
     def get_replayed_dlq_ids(self, statuses: tuple[str, ...] = ("REPLAYED",)) -> set[str]:
         if not statuses:

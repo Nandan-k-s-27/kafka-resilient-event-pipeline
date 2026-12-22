@@ -12,6 +12,15 @@ permissions:
 jobs:
   schema-compatibility-gate:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: ci_only_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-retries 10
     steps:
       - uses: actions/checkout@v4
         with:
@@ -22,7 +31,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install dependencies
-        run: pip install fastavro jsonschema pydantic prometheus-client pyyaml typer rich pytest requests
+        run: pip install -e ".[dev]"
 
       - name: Parse every Avro schema with fastavro
         run: |
@@ -81,5 +90,7 @@ jobs:
               print('YAML OK:', path)
           "
 
-      - name: Run unit & chaos verification tests
+      - name: Run unit, chaos & PostgreSQL sink tests
+        env:
+          PIPELINE_TEST_PG_DSN: postgresql://postgres:ci_only_password@localhost:5432/postgres
         run: pytest
