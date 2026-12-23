@@ -1,0 +1,75 @@
+# Two rules of thumb: alert on "backlog and no progress", not on lag alone (a large lag that is
+# shrinking is a recovery), and link every alert to its section of the runbook.
+groups:
+  - name: pipeline
+    rules:
+      - alert: SinkStalled
+        expr: sum by (sink) (pipeline_consumer_lag) > 0 and sum by (sink) (rate(pipeline_events_total[5m])) == 0
+        for: 5m
+        labels: { severity: page }
+        annotations:
+          summary: "{{ $labels.sink }} has a backlog and is making no progress"
+          runbook: ops/runbook.md#sink-stalled
+
+      # A dead process exports no lag, so SinkStalled can never see it
+      - alert: SinkDown
+        expr: up{job="pipeline_sinks"} == 0 and max_over_time(up{job="pipeline_sinks"}[1h]) == 1
+        for: 1m
+        labels: { severity: page }
+        annotations:
+          summary: "The {{ $labels.process }} process was running and is now gone"
+          runbook: ops/runbook.md#sink-down
+
+      # Per partition: one stuck partition hides inside a healthy total
+      - alert: SinkFallingBehind
+        expr: min_over_time(pipeline_consumer_lag[10m]) > 500 and delta(pipeline_consumer_lag[10m]) >= 0
+        for: 5m
+        labels: { severity: ticket }
+        annotations:
+          summary: "{{ $labels.sink }} partition {{ $labels.partition }} is {{ $value }} events behind and not catching up"
+          runbook: ops/runbook.md#sink-falling-behind
+
+      - alert: DestinationErrors
+        expr: increase(pipeline_commit_failures_total[5m]) > 3
+        for: 0m
+        labels: { severity: ticket }
+        annotations:
+          summary: "{{ $labels.sink }} failed {{ $value | humanize }} writes in 5 minutes"
+          runbook: ops/runbook.md#destination-errors
+
+      - alert: DeadLetterSpike
+        expr: >
+          sum by (sink) (rate(pipeline_events_total{outcome=~"dlq|skipped"}[10m]))
+          / sum by (sink) (rate(pipeline_events_total[10m])) > 0.01
+        for: 10m
+        labels: { severity: ticket }
+        annotations:
+          summary: "More than 1% of the events {{ $labels.sink }} reads are poison"
+          runbook: ops/runbook.md#dead-letter-spike
+
+      - alert: PipelineFreshnessStale
+        expr: pipeline_freshness_staleness_seconds > 120
+        for: 1m
+        labels: { severity: ticket }
+        annotations:
+          summary: "Nothing new stored in {{ $labels.sink }} for {{ $value | humanizeDuration }}"
+          runbook: ops/runbook.md#pipeline-freshness-stale
+
+      # Only the database sink promises 2 seconds; cloud sinks batch for longer by design
+      - alert: HighEndToEndP99Latency
+        expr: >
+          histogram_quantile(0.99, sum by (sink, le)
+          (rate(pipeline_end_to_end_seconds_bucket{sink=~"postgres|sqlite"}[5m]))) > 2
+        for: 5m
+        labels: { severity: ticket }
+        annotations:
+          summary: "{{ $labels.sink }} p99 latency is {{ $value | humanizeDuration }}, over the 2 s target"
+          runbook: ops/runbook.md#high-end-to-end-p99-latency
+
+      - alert: RowConservationBroken
+        expr: pipeline_row_conservation_ok == 0
+        for: 0m
+        labels: { severity: page }
+        annotations:
+          summary: "{{ $labels.sink }} read events it cannot account for"
+          runbook: ops/runbook.md#row-conservation-broken

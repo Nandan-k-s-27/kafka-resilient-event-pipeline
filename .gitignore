@@ -11,3 +11,6 @@ __pycache__/
 !examples/sample_orders.jsonl
 logs/
 .env
+# Snowflake credentials
+profile.json
+*.p8

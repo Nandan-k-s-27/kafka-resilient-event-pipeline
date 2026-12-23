@@ -1,0 +1,25 @@
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
+scrape_configs:
+  # One process per destination, one port each. Sinks you do not run just show as down;
+  # SinkDown only fires for one that was up in the last hour.
+  - job_name: pipeline_sinks
+    static_configs:
+      - targets: ["host.docker.internal:9108"]
+        labels: { process: postgres }
+      - targets: ["host.docker.internal:9109"]
+        labels: { process: snowflake }
+      - targets: ["host.docker.internal:9110"]
+        labels: { process: databricks }
+      - targets: ["host.docker.internal:9111"]
+        labels: { process: fabric }

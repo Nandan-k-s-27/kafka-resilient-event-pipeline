@@ -1,0 +1,21 @@
+# Alerts show at http://localhost:9095. To be notified, add a slack_configs, pagerduty_configs
+# or webhook_configs block to each receiver. Keep its secret in a mounted file, not in Git.
+route:
+  receiver: ticket
+  group_by: [alertname, sink]
+  group_wait: 10s
+  repeat_interval: 4h
+  routes:
+    - matchers: ['severity="page"']
+      receiver: page
+      repeat_interval: 30m
+
+receivers:
+  - name: page
+  - name: ticket
+
+# A stalled sink is also behind and stale; one page is enough
+inhibit_rules:
+  - source_matchers: ['alertname="SinkStalled"']
+    target_matchers: ['alertname=~"SinkFallingBehind|PipelineFreshnessStale"']
+    equal: [sink]

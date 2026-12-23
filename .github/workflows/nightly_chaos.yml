@@ -1,0 +1,38 @@
+name: Nightly chaos suite
+
+on:
+  schedule:
+    - cron: "30 20 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  chaos:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev]"
+      - run: docker compose up -d --wait kafka-1 kafka-2 kafka-3 postgres
+      - name: Run every drill, then the benchmark
+        run: |
+          failed=0
+          for step in drill_1_kill_sinks drill_2_lose_broker drill_3_destination_down \
+                      drill_4_poison_event drill_5_replay_dlq drill_6_registry_down benchmark; do
+            echo "::group::$step"
+            python -m "chaos.$step" || { echo "::error::$step failed"; failed=1; }
+            echo "::endgroup::"
+          done
+          exit $failed
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: chaos-results
+          path: |
+            chaos/results/*.json
+            .local_broker/chaos_live/**/*.log

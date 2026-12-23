@@ -1,68 +1,90 @@
+# Core stack (3 Kafka brokers + Postgres):   docker compose up -d
+# Add Schema Registry (Avro on the wire):    docker compose --profile registry up -d
+# Add Prometheus + Alertmanager + Grafana:   docker compose --profile observability up -d
+#
+# The profiles exist because the whole stack needs about 3 GB of Docker memory.
+
+x-kafka: &kafka
+  image: ${KAFKA_IMAGE:-apache/kafka:4.4.0}
+  restart: unless-stopped
+  mem_limit: 640m
+  healthcheck:
+    test: ["CMD", "nc", "-z", "localhost", "29092"]
+    interval: 5s
+    timeout: 3s
+    retries: 24
+
+x-kafka-env: &kafka-env
+  KAFKA_HEAP_OPTS: "-Xms256m -Xmx256m"
+  KAFKA_PROCESS_ROLES: "broker,controller"
+  KAFKA_CONTROLLER_QUORUM_VOTERS: "1@kafka-1:29093,2@kafka-2:29093,3@kafka-3:29093"
+  KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT"
+  KAFKA_INTER_BROKER_LISTENER_NAME: "PLAINTEXT"
+  KAFKA_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
+  # One broker can die without losing an acknowledged write
+  KAFKA_DEFAULT_REPLICATION_FACTOR: 3
+  KAFKA_MIN_INSYNC_REPLICAS: 2
+  KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+  KAFKA_UNCLEAN_LEADER_ELECTION_ENABLE: "false"
+  KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+  KAFKA_LOG_RETENTION_HOURS: 168
+  KAFKA_NUM_PARTITIONS: 3
+  KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+  CLUSTER_ID: "MkU3OEVBNTcwNTJENDM2Qk"
+
 services:
-  kafka:
-    image: confluentinc/cp-kafka:7.7.1
-    container_name: kafka-kraft-broker
-    restart: unless-stopped
-    ports:
-      - "9092:9092"
+  kafka-1:
+    <<: *kafka
+    container_name: kafka-1
+    ports: ["9092:9092"]
     environment:
+      <<: *kafka-env
       KAFKA_NODE_ID: 1
-      KAFKA_PROCESS_ROLES: "broker,controller"
-      KAFKA_CONTROLLER_QUORUM_VOTERS: "1@kafka:29093"
       KAFKA_LISTENERS: "PLAINTEXT://0.0.0.0:29092,CONTROLLER://0.0.0.0:29093,EXTERNAL://0.0.0.0:9092"
-      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka:29092,EXTERNAL://localhost:9092"
-      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT"
-      KAFKA_INTER_BROKER_LISTENER_NAME: "PLAINTEXT"
-      KAFKA_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
-      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
-      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
-      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
-      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
-      KAFKA_LOG_RETENTION_HOURS: 168
-      KAFKA_NUM_PARTITIONS: 3
-      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
-      CLUSTER_ID: "MkU3OEVBNTcwNTJENDM2Qk"
-    healthcheck:
-      test: ["CMD-SHELL", "kafka-topics --bootstrap-server localhost:29092 --list"]
-      interval: 5s
-      timeout: 5s
-      retries: 10
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka-1:29092,EXTERNAL://localhost:9092"
+
+  kafka-2:
+    <<: *kafka
+    container_name: kafka-2
+    ports: ["9093:9093"]
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 2
+      KAFKA_LISTENERS: "PLAINTEXT://0.0.0.0:29092,CONTROLLER://0.0.0.0:29093,EXTERNAL://0.0.0.0:9093"
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka-2:29092,EXTERNAL://localhost:9093"
+
+  kafka-3:
+    <<: *kafka
+    container_name: kafka-3
+    ports: ["9094:9094"]
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 3
+      KAFKA_LISTENERS: "PLAINTEXT://0.0.0.0:29092,CONTROLLER://0.0.0.0:29093,EXTERNAL://0.0.0.0:9094"
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka-3:29092,EXTERNAL://localhost:9094"
 
   kafka-init:
-    image: confluentinc/cp-kafka:7.7.1
+    image: ${KAFKA_IMAGE:-apache/kafka:4.4.0}
     depends_on:
-      kafka:
-        condition: service_healthy
+      kafka-1: { condition: service_healthy }
+      kafka-2: { condition: service_healthy }
+      kafka-3: { condition: service_healthy }
+    environment:
+      KAFKA_HEAP_OPTS: "-Xmx128m"
     entrypoint: ["/bin/bash", "-c"]
     command:
       - |
-        kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic orders.events.v1 --partitions 3 --replication-factor 1
-        kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic orders.events.dlq --partitions 3 --replication-factor 1
-        kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic orders.events.late --partitions 3 --replication-factor 1
-        kafka-topics --bootstrap-server kafka:29092 --describe
-
-  schema-registry:
-    image: confluentinc/cp-schema-registry:7.7.1
-    container_name: schema-registry
-    restart: unless-stopped
-    depends_on:
-      kafka:
-        condition: service_healthy
-    ports:
-      - "8081:8081"
-    environment:
-      SCHEMA_REGISTRY_HOST_NAME: schema-registry
-      SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: "PLAINTEXT://kafka:29092"
-      SCHEMA_REGISTRY_LISTENERS: "http://0.0.0.0:8081"
-      SCHEMA_REGISTRY_SCHEMA_COMPATIBILITY_LEVEL: "BACKWARD"
-    healthcheck:
-      test: ["CMD-SHELL", "curl -sf http://localhost:8081/subjects || exit 1"]
-      interval: 5s
-      timeout: 5s
-      retries: 10
+        set -e
+        # The DLQ holds full payloads, so it gets the same replication and retention as the source topic
+        for topic in orders.events.v1 orders.events.dlq orders.events.late; do
+          /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka-1:29092 --create --if-not-exists \
+            --topic "$$topic" --partitions 3 --replication-factor 3 --config min.insync.replicas=2
+        done
 
   postgres:
-    image: postgres:16-alpine
+    image: postgres:18-alpine
     container_name: events-postgres
     restart: unless-stopped
     ports:
@@ -72,24 +94,81 @@ services:
       POSTGRES_PASSWORD: pipeline_password
       POSTGRES_DB: events_dw
     volumes:
-      - postgres_data:/var/lib/postgresql/data
+      # New volume name on purpose: 18 cannot open a data directory written by 16
+      - postgres18_data:/var/lib/postgresql
       - ./sql/postgres_init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U pipeline -d events_dw"]
       interval: 5s
       retries: 10
 
+  schema-registry:
+    image: confluentinc/cp-schema-registry:8.4.1
+    container_name: schema-registry
+    profiles: ["registry"]
+    restart: unless-stopped
+    mem_limit: 640m
+    depends_on:
+      kafka-1: { condition: service_healthy }
+      kafka-2: { condition: service_healthy }
+      kafka-3: { condition: service_healthy }
+    ports:
+      - "8081:8081"
+    environment:
+      SCHEMA_REGISTRY_HEAP_OPTS: "-Xms128m -Xmx256m"
+      SCHEMA_REGISTRY_HOST_NAME: schema-registry
+      SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: "PLAINTEXT://kafka-1:29092,PLAINTEXT://kafka-2:29092,PLAINTEXT://kafka-3:29092"
+      SCHEMA_REGISTRY_LISTENERS: "http://0.0.0.0:8081"
+      SCHEMA_REGISTRY_SCHEMA_COMPATIBILITY_LEVEL: "BACKWARD_TRANSITIVE"
+    healthcheck:
+      # The image has no curl
+      test:
+        - CMD
+        - bash
+        - -c
+        - 'exec 3<>/dev/tcp/localhost/8081 && printf "GET /subjects HTTP/1.0\r\n\r\n" >&3 && head -1 <&3 | grep -q " 200 "'
+      interval: 5s
+      timeout: 5s
+      retries: 24
+
   prometheus:
-    image: prom/prometheus:v2.54.1
+    image: prom/prometheus:v3.17.0
     container_name: pipeline-prometheus
+    profiles: ["observability"]
     restart: unless-stopped
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
       - "9090:9090"
     volumes:
-      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
-      - ./monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - ./ops/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./ops/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+
+  alertmanager:
+    image: prom/alertmanager:v0.35.1
+    container_name: pipeline-alertmanager
+    profiles: ["observability"]
+    restart: unless-stopped
+    ports:
+      - "9095:9093"
+    volumes:
+      - ./ops/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+
+  grafana:
+    image: grafana/grafana:13.4.0
+    container_name: pipeline-grafana
+    profiles: ["observability"]
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      # Local demo only: read-only anonymous access, no default admin login prompt
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+    volumes:
+      - ./ops/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./ops/grafana/dashboards:/var/lib/grafana/dashboards:ro
 
 volumes:
-  postgres_data:
+  postgres18_data:

@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:16-alpine
+        image: postgres:18-alpine
         env:
           POSTGRES_PASSWORD: ci_only_password
         ports:
@@ -22,7 +22,7 @@ jobs:
         options: >-
           --health-cmd pg_isready --health-interval 5s --health-retries 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -80,17 +80,42 @@ jobs:
               --compatibility BACKWARD
           fi
 
-      - name: Validate docker-compose.yml and Prometheus config YAML
+      - name: Validate Compose, Prometheus and Alertmanager config, and test the alert rules
         run: |
-          python -c "
-          import yaml
-          for path in ('docker-compose.yml', 'monitoring/prometheus.yml', 'monitoring/alerts.yml'):
-              with open(path, encoding='utf-8') as f:
-                  yaml.safe_load(f)
-              print('YAML OK:', path)
-          "
+          docker compose --profile registry --profile observability config -q
+          docker run --rm -v "$PWD/ops/prometheus:/etc/prometheus:ro" --entrypoint promtool prom/prometheus:v3.17.0 check config /etc/prometheus/prometheus.yml
+          docker run --rm -v "$PWD/ops/prometheus:/t:ro" --entrypoint promtool prom/prometheus:v3.17.0 test rules /t/alerts_test.yml
+          docker run --rm -v "$PWD/ops/alertmanager:/t:ro" --entrypoint amtool prom/alertmanager:v0.35.1 check-config /t/alertmanager.yml
+
+      - name: Result tables match the evidence files
+        run: python -m chaos.report --check
 
       - name: Run unit, chaos & PostgreSQL sink tests
         env:
           PIPELINE_TEST_PG_DSN: postgresql://postgres:ci_only_password@localhost:5432/postgres
         run: pytest
+
+  live-kafka-drills:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev]"
+      # The same Compose file as on a laptop, so CI tests the stack people actually run
+      - run: docker compose up -d --wait kafka-1 kafka-2 kafka-3 postgres
+      - name: Drill 1, kill every sink mid-batch
+        run: python -m chaos.drill_1_kill_sinks --kills 3
+      - name: Drill 4, poison events
+        run: python -m chaos.drill_4_poison_event
+      - name: Drill 5, replay the DLQ twice
+        run: python -m chaos.drill_5_replay_dlq
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: drill-evidence
+          path: |
+            chaos/results/*.json
+            .local_broker/chaos_live/**/*.log

@@ -1,0 +1,57 @@
+# Run: docker compose run --rm --no-deps --entrypoint promtool -v "$PWD/ops/prometheus:/t" prometheus test rules /t/alerts_test.yml
+rule_files: [alerts.yml]
+evaluation_interval: 1m
+
+tests:
+  - name: backlog and no progress pages; a shrinking backlog does not
+    interval: 1m
+    input_series:
+      - { series: 'pipeline_consumer_lag{sink="snowflake",partition="0"}', values: "900x20" }
+      - { series: 'pipeline_events_total{sink="snowflake",outcome="written"}', values: "100x20" }
+      - { series: 'pipeline_consumer_lag{sink="postgres",partition="0"}', values: "9000-400x20" }
+      - { series: 'pipeline_events_total{sink="postgres",outcome="written"}', values: "0+400x20" }
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: SinkStalled
+        exp_alerts:
+          - exp_labels: { severity: page, sink: snowflake }
+            exp_annotations:
+              summary: snowflake has a backlog and is making no progress
+              runbook: ops/runbook.md#sink-stalled
+      - eval_time: 18m
+        alertname: SinkFallingBehind
+        exp_alerts:
+          - exp_labels: { severity: ticket, sink: snowflake, partition: "0" }
+            exp_annotations:
+              summary: snowflake partition 0 is 900 events behind and not catching up
+              runbook: ops/runbook.md#sink-falling-behind
+
+  - name: a process that dies pages; one that never ran does not
+    interval: 1m
+    input_series:
+      - { series: 'up{job="pipeline_sinks",process="postgres"}', values: "1x5 0x10" }
+      - { series: 'up{job="pipeline_sinks",process="fabric"}', values: "0x15" }
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: SinkDown
+        exp_alerts:
+          - exp_labels: { severity: page, job: pipeline_sinks, process: postgres }
+            exp_annotations:
+              summary: The postgres process was running and is now gone
+              runbook: ops/runbook.md#sink-down
+
+  - name: two percent poison raises a ticket, half a percent does not
+    interval: 1m
+    input_series:
+      - { series: 'pipeline_events_total{sink="postgres",outcome="written"}', values: "0+980x30" }
+      - { series: 'pipeline_events_total{sink="postgres",outcome="dlq"}', values: "0+20x30" }
+      - { series: 'pipeline_events_total{sink="databricks",outcome="written"}', values: "0+995x30" }
+      - { series: 'pipeline_events_total{sink="databricks",outcome="skipped"}', values: "0+5x30" }
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: DeadLetterSpike
+        exp_alerts:
+          - exp_labels: { severity: ticket, sink: postgres }
+            exp_annotations:
+              summary: More than 1% of the events postgres reads are poison
+              runbook: ops/runbook.md#dead-letter-spike

@@ -176,5 +176,5 @@ def test_long_running_consumer_exposes_lag_and_staleness(pipeline) -> None:
         stop.set()
         thread.join(timeout=10)
 
-    assert 'kafka_consumer_lag{partition="0"}' in live
-    assert "pipeline_freshness_staleness_seconds " in live
+    assert 'pipeline_consumer_lag{sink="sqlite",partition="0"}' in live
+    assert 'pipeline_freshness_staleness_seconds{sink="sqlite"}' in live

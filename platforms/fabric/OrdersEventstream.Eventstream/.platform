@@ -1,0 +1,5 @@
+{
+  "$schema": "https://developer.microsoft.com/json-schemas/fabric/gitIntegration/platformProperties/2.0.0/schema.json",
+  "metadata": { "type": "Eventstream", "displayName": "OrdersEventstream" },
+  "config": { "version": "2.0", "logicalId": "7b1f6a52-3c0e-4d5b-9a55-0f6f2f0c8e11" }
+}

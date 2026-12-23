@@ -1,0 +1,72 @@
+{
+  "drill": "benchmark",
+  "passed": true,
+  "started_at": "2026-12-23T03:56:09+00:00",
+  "duration_s": 59.1,
+  "sinks": {
+    "postgres": {
+      "steady": {
+        "offered_rate": 500,
+        "events": 7500,
+        "all_stored": true,
+        "events_per_second": 498.4,
+        "p50_ms": 248.418,
+        "p95_ms": 1340.014,
+        "p99_ms": 1940.689
+      },
+      "burst": {
+        "events": 15000,
+        "all_stored": true,
+        "events_per_second": 4638.2,
+        "p50_ms": 2147.885,
+        "p95_ms": 3333.139,
+        "p99_ms": 3368.381
+      },
+      "mean_message_bytes": 305,
+      "rows": {
+        "rows_expected": 22800,
+        "rows_found": 22800,
+        "guarantee": "one row per event",
+        "ok": true
+      }
+    },
+    "databricks": {
+      "steady": {
+        "offered_rate": 500,
+        "events": 7500,
+        "all_stored": true,
+        "events_per_second": 500.0,
+        "p50_ms": 201.98,
+        "p95_ms": 879.937,
+        "p99_ms": 1179.725
+      },
+      "burst": {
+        "events": 15000,
+        "all_stored": true,
+        "events_per_second": 5105.5,
+        "p50_ms": 1678.241,
+        "p95_ms": 1893.777,
+        "p99_ms": 1914.319
+      },
+      "mean_message_bytes": 305,
+      "rows": {
+        "rows_expected": 22800,
+        "rows_found": 22800,
+        "missing": 0,
+        "repeated_offsets": 0,
+        "unique_events_expected": 22800,
+        "unique_events_found": 22800,
+        "guarantee": "one row per offset",
+        "ok": true
+      }
+    }
+  },
+  "environment": {
+    "hardware": "11th Gen Intel(R) Core(TM) i5-1135G7 @ 2.40GHz, 8 threads",
+    "os": "Windows-11",
+    "kafka": "kafka-local:4.4.0",
+    "brokers": 3,
+    "partitions": 3,
+    "replication_factor": 3
+  }
+}

@@ -5,6 +5,7 @@ in either local WAL mode or live Docker Kafka KRaft + PostgreSQL 16 mode.
 from __future__ import annotations
 
 import json
+import os
 import signal
 import sys
 import threading
@@ -17,15 +18,33 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from pipeline.broker import BrokerClient, KafkaKRaftBroker, LocalPartitionedBroker  # noqa: E402
 from pipeline.consumer import ResilientOrderConsumer  # noqa: E402
 from pipeline.metrics import PipelineMetrics, start_metrics_server  # noqa: E402
-from pipeline.producer import replay_events, replay_events_from_jsonl  # noqa: E402
+from pipeline.producer import (  # noqa: E402
+    avro_encoder,
+    json_encoder,
+    replay_events,
+    replay_events_from_jsonl,
+)
+from pipeline.reconcile import expected_offsets, reconcile_query  # noqa: E402
+from pipeline.schema_registry import load_schema  # noqa: E402
+from pipeline.serde import EventDecoder  # noqa: E402
 from pipeline.sink import PostgresMergeSink, SinkBackend, SqliteMergeSink  # noqa: E402
+from pipeline.sinks.base import CloudSink  # noqa: E402
+from pipeline.sinks.runner import SinkRunner  # noqa: E402
+from pipeline.sinks.source import KafkaSource, LocalSource  # noqa: E402
 
-app = typer.Typer(help="Operate the resilient Kafka KRaft event pipeline")
+SCHEMAS = Path(__file__).resolve().parents[2] / "schemas"
+
+# Locals stay out of tracebacks: they hold connection strings and secrets
+app = typer.Typer(
+    help="Operate the resilient Kafka KRaft event pipeline", pretty_exceptions_show_locals=False
+)
 
 
-def _broker(mode: str, broker_dir: Path, bootstrap_servers: str) -> BrokerClient:
+def _broker(
+    mode: str, broker_dir: Path, bootstrap_servers: str, instance_id: str | None = None
+) -> BrokerClient:
     if mode == "kafka":
-        return KafkaKRaftBroker(bootstrap_servers)
+        return KafkaKRaftBroker(bootstrap_servers, instance_id=instance_id)
     return LocalPartitionedBroker(broker_dir)
 
 
@@ -33,6 +52,58 @@ def _sink(pg_dsn: str | None, db_path: Path) -> SinkBackend:
     if pg_dsn:
         return PostgresMergeSink(pg_dsn)
     return SqliteMergeSink(db_path)
+
+
+def _stop_on_signal() -> threading.Event:
+    """Finish the in-flight batch and exit cleanly on Ctrl+C or `docker stop`."""
+    stop = threading.Event()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda *_: stop.set())
+    return stop
+
+
+def _env(*names: str) -> list[str]:
+    """Read required settings from the environment, naming every missing one at once."""
+    missing = [name for name in names if not os.environ.get(name)]
+    if missing:
+        raise typer.BadParameter(f"set these environment variables first: {', '.join(missing)}")
+    return [os.environ[name] for name in names]
+
+
+def _cloud_sink(target: str, topic: str, volume_path: str | None) -> CloudSink:
+    if target == "snowflake":
+        from pipeline.sinks.snowflake_named import SnowflakeNamedChannelSink
+
+        database, schema, table, profile = _env(
+            "SNOWFLAKE_DATABASE", "SNOWFLAKE_SCHEMA", "SNOWFLAKE_TABLE", "SNOWFLAKE_PROFILE_JSON"
+        )
+        return SnowflakeNamedChannelSink.connect(topic, database, schema, table, profile)
+    if target == "databricks-files":
+        from pipeline.sinks.databricks_files import DatabricksFilesSink, DatabricksVolume, LocalVolume
+
+        if not volume_path:
+            raise typer.BadParameter("--volume-path is required for databricks-files")
+        volume = DatabricksVolume() if volume_path.startswith("/Volumes/") else LocalVolume()
+        return DatabricksFilesSink(volume, volume_path, topic)
+    if target == "databricks-zerobus":
+        from pipeline.sinks.databricks_zerobus import DatabricksZerobusSink
+
+        return DatabricksZerobusSink.connect(
+            *_env(
+                "ZEROBUS_ENDPOINT", "DATABRICKS_HOST", "ZEROBUS_TABLE_NAME",
+                "DATABRICKS_CLIENT_ID", "DATABRICKS_CLIENT_SECRET",
+            )
+        )
+    if target == "fabric":
+        from pipeline.sinks.fabric_eventstream import FabricEventstreamSink, eventstream_config
+
+        bootstrap, connection_string, entity = _env(
+            "FABRIC_BOOTSTRAP_SERVERS", "FABRIC_CONNECTION_STRING", "FABRIC_ENTITY"
+        )
+        return FabricEventstreamSink(eventstream_config(bootstrap, connection_string), entity)
+    raise typer.BadParameter(
+        "target must be snowflake, databricks-files, databricks-zerobus or fabric"
+    )
 
 
 @app.command()
@@ -50,8 +121,14 @@ def produce(
     exact_faults: bool = typer.Option(False),
     schema_version: int = typer.Option(1),
     seed: int = typer.Option(42),
+    first_seq: int = typer.Option(1, help="First event number; separate runs need separate ranges"),
+    registry_url: str | None = typer.Option(None, help="Send Avro, using this Schema Registry"),
 ) -> None:
     """Replay a real JSONL event log or synthetic fault-injected stream."""
+    encode = json_encoder
+    if registry_url:
+        name = "order_event_v2_compatible.avsc" if schema_version >= 2 else "order_event_v1.avsc"
+        encode = avro_encoder(registry_url, f"{topic}-value", load_schema(SCHEMAS / name))
     broker = _broker(mode, broker_dir, bootstrap_servers)
     try:
         if input_file is not None:
@@ -68,6 +145,8 @@ def produce(
                 exact_fault_counts=exact_faults,
                 schema_version=schema_version,
                 seed=seed,
+                encode=encode,
+                first_seq=first_seq,
             )
     finally:
         broker.close()
@@ -77,7 +156,11 @@ def produce(
 @app.command()
 def consume(
     topic: str = typer.Option("orders.events.v1"),
+    dlq_topic: str = typer.Option("orders.events.dlq"),
+    late_topic: str = typer.Option("orders.events.late"),
     group_id: str = typer.Option("orders-mergesink-v1"),
+    instance_id: str | None = typer.Option(None, help="Static member id: faster restart after a crash"),
+    registry_url: str | None = typer.Option(None, help="Schema Registry, needed to read Avro events"),
     mode: str = typer.Option("local", help="local or kafka"),
     broker_dir: Path = typer.Option(Path(".local_broker")),
     bootstrap_servers: str = typer.Option("localhost:9092"),
@@ -90,35 +173,100 @@ def consume(
     drain: bool = typer.Option(True, help="Drain until lag hits 0 and exit"),
 ) -> None:
     """Start the manual-offset resilient consumer with optional Prometheus exporter."""
-    broker = _broker(mode, broker_dir, bootstrap_servers)
+    decoder = EventDecoder(registry_url)
+    decoder.check_registry()
+    broker = _broker(mode, broker_dir, bootstrap_servers, instance_id)
     sink = _sink(pg_dsn, db_path)
-    metrics = PipelineMetrics()
+    metrics = PipelineMetrics(sink=sink.name)
     server = start_metrics_server(metrics, port=metrics_port) if metrics_port > 0 else None
     try:
         consumer = ResilientOrderConsumer(
             broker=broker,
             sink=sink,
             topic=topic,
+            dlq_topic=dlq_topic,
+            late_topic=late_topic,
             group_id=group_id,
             watermark_minutes=watermark_minutes,
             max_future_skew_minutes=max_future_skew_minutes,
             batch_size=batch_size,
             metrics=metrics,
+            decoder=decoder,
         )
         if drain:
             consumer.drain_all()
         else:
-            stop = threading.Event()
-            # Finish the in-flight batch and exit cleanly on Ctrl+C or `docker stop`
-            for sig in (signal.SIGINT, signal.SIGTERM):
-                signal.signal(sig, lambda *_: stop.set())
-            consumer.run_until_stopped(stop, drain_after_stop=False)
+            consumer.run_until_stopped(_stop_on_signal(), drain_after_stop=False)
         print(json.dumps(metrics.to_summary_dict(), indent=2))
     finally:
         if server is not None:
             server.shutdown()
         sink.close()
         broker.close()
+
+
+@app.command()
+def sink(
+    target: str = typer.Argument(help="snowflake, databricks-files, databricks-zerobus or fabric"),
+    topic: str = typer.Option("orders.events.v1"),
+    group_id: str | None = typer.Option(None, help="Default: orders-sink-<target>"),
+    instance_id: str | None = typer.Option(None, help="Static member id: faster restart after a crash"),
+    registry_url: str | None = typer.Option(None, help="Schema Registry, needed to read Avro events"),
+    mode: str = typer.Option("local", help="local or kafka"),
+    broker_dir: Path = typer.Option(Path(".local_broker")),
+    bootstrap_servers: str = typer.Option("localhost:9092"),
+    volume_path: str | None = typer.Option(
+        None, help="databricks-files: /Volumes/<catalog>/<schema>/<volume>/..., or a local folder"
+    ),
+    batch_size: int = typer.Option(500),
+    linger_s: float = typer.Option(0.5, help="Longest wait to fill a batch"),
+    metrics_port: int = typer.Option(0, help="Expose Prometheus /metrics on this port"),
+    drain: bool = typer.Option(False, help="Exit once the topic is fully stored"),
+) -> None:
+    """Run one cloud sink in its own consumer group."""
+    # One group per destination: a slow or broken one falls behind alone
+    group = group_id or f"orders-sink-{target}"
+    decoder = EventDecoder(registry_url)
+    decoder.check_registry()
+    cloud = _cloud_sink(target, topic, volume_path)
+    metrics = PipelineMetrics(sink=cloud.name)
+    server = start_metrics_server(metrics, port=metrics_port) if metrics_port > 0 else None
+    runner = SinkRunner(
+        lambda start: KafkaSource(bootstrap_servers, topic, group, start, instance_id)
+        if mode == "kafka"
+        else LocalSource(LocalPartitionedBroker(broker_dir), topic, group, start),
+        cloud,
+        metrics,
+        decoder=decoder,
+        batch_size=batch_size,
+        linger_s=linger_s,
+    )
+    try:
+        runner.run(_stop_on_signal(), drain=drain)
+    finally:
+        runner.close()
+        if server is not None:
+            server.shutdown()
+    print(json.dumps(metrics.to_summary_dict(), indent=2))
+
+
+@app.command()
+def reconcile(
+    table: str = typer.Option("orders_events", help="Destination table to check"),
+    dialect: str = typer.Option("sql", help="sql (Snowflake, Databricks) or kql (Fabric)"),
+    topic: str = typer.Option("orders.events.v1"),
+    registry_url: str | None = typer.Option(None),
+    mode: str = typer.Option("local", help="local or kafka"),
+    broker_dir: Path = typer.Option(Path(".local_broker")),
+    bootstrap_servers: str = typer.Option("localhost:9092"),
+) -> None:
+    """Read the topic and print a query that returns no rows if the destination matches it."""
+    broker = _broker(mode, broker_dir, bootstrap_servers)
+    try:
+        expected = expected_offsets(broker.read_all_messages(topic), EventDecoder(registry_url))
+    finally:
+        broker.close()
+    print(reconcile_query(expected, table, dialect))
 
 
 @app.command()

@@ -1,0 +1,53 @@
+# Deploys the cloud objects on merge. Does nothing until you:
+#   1. create a protected environment called "production" (Settings > Environments, add a reviewer)
+#   2. add the secrets named below to it
+#   3. set the repository variables DEPLOY_SNOWFLAKE and/or DEPLOY_DATABRICKS to "true"
+# Fabric: connect the workspace to this repository with Fabric's own Git integration.
+name: Deploy cloud objects
+
+on:
+  push:
+    branches: [main]
+    paths: ["platforms/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: deploy-production
+
+jobs:
+  databricks:
+    if: vars.DEPLOY_DATABRICKS == 'true'
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
+      DATABRICKS_CLIENT_ID: ${{ secrets.DATABRICKS_CLIENT_ID }}
+      DATABRICKS_CLIENT_SECRET: ${{ secrets.DATABRICKS_CLIENT_SECRET }}
+      BUNDLE_VAR_catalog: ${{ vars.DATABRICKS_CATALOG }}
+    defaults:
+      run:
+        working-directory: platforms/databricks
+    steps:
+      - uses: actions/checkout@v7
+      - uses: databricks/setup-cli@main
+      - run: databricks bundle validate --target prod
+      - run: databricks bundle deploy --target prod
+
+  snowflake:
+    if: vars.DEPLOY_SNOWFLAKE == 'true'
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      SNOWFLAKE_ACCOUNT: ${{ secrets.SNOWFLAKE_ACCOUNT }}
+      SNOWFLAKE_USER: ${{ secrets.SNOWFLAKE_DEPLOY_USER }}
+      SNOWFLAKE_AUTHENTICATOR: SNOWFLAKE_JWT
+      SNOWFLAKE_PRIVATE_KEY_RAW: ${{ secrets.SNOWFLAKE_DEPLOY_PRIVATE_KEY }}
+      SINK_PUBLIC_KEY: ${{ secrets.SNOWFLAKE_SINK_PUBLIC_KEY }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: pip install snowflake-cli
+      - run: |
+          sed "s|<PUBLIC_KEY>|$SINK_PUBLIC_KEY|" platforms/snowflake/objects.sql > "$RUNNER_TEMP/objects.sql"
+          snow sql --temporary-connection --filename "$RUNNER_TEMP/objects.sql"

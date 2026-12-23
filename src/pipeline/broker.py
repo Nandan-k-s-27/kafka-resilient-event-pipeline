@@ -15,11 +15,13 @@ import json
 import os
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO, Protocol
+from typing import Any, BinaryIO, Protocol, TypeVar
+
+T = TypeVar("T")
 
 
 @dataclass(frozen=True)
@@ -54,6 +56,62 @@ class BrokerClient(Protocol):
     def read_all_messages(self, topic: str) -> list[BrokerMessage]: ...
     def seek_offsets(self, topic: str, group_id: str, offsets: dict[int, int]) -> None: ...
     def close(self) -> None: ...
+
+
+def kafka_client_config(bootstrap_servers: str) -> dict[str, Any]:
+    """Connection settings shared by every Kafka client.
+
+    TLS and SASL come from the environment so credentials never appear in a command line:
+    KAFKA_SECURITY_PROTOCOL, KAFKA_SASL_MECHANISM, KAFKA_SASL_USERNAME, KAFKA_SASL_PASSWORD,
+    KAFKA_SSL_CA_LOCATION.
+    """
+    config: dict[str, Any] = {"bootstrap.servers": bootstrap_servers}
+    for key in (
+        "security.protocol", "sasl.mechanism", "sasl.username", "sasl.password", "ssl.ca.location",
+    ):
+        value = os.environ.get("KAFKA_" + key.replace(".", "_").upper())
+        if value:
+            config[key] = value
+    return config
+
+
+# Normal while a broker restarts or leadership moves. `KafkaError.retriable()` cannot be used for
+# this: the client only sets it for transactional calls and reports False for all of these.
+TRANSIENT_KAFKA_ERRORS = (
+    "NOT_COORDINATOR",
+    "COORDINATOR_NOT_AVAILABLE",
+    "COORDINATOR_LOAD_IN_PROGRESS",
+    "NOT_LEADER_FOR_PARTITION",
+    "LEADER_NOT_AVAILABLE",
+    "REPLICA_NOT_AVAILABLE",
+    "REQUEST_TIMED_OUT",
+    "NETWORK_EXCEPTION",
+    "_TIMED_OUT",
+    "_TRANSPORT",
+    "_ALL_BROKERS_DOWN",
+    "_WAIT_COORD",
+    "_RESOLVE",
+)
+
+
+def is_transient_kafka_error(err: Any) -> bool:
+    from confluent_kafka import KafkaError
+
+    return err.code() in {getattr(KafkaError, name) for name in TRANSIENT_KAFKA_ERRORS}
+
+
+def retry_transient(call: Callable[[], T], timeout_s: float = 45.0) -> T:
+    """Ride out a leader election or broker restart instead of crashing on it."""
+    from confluent_kafka import KafkaException
+
+    deadline = time.monotonic() + timeout_s
+    while True:
+        try:
+            return call()
+        except KafkaException as exc:
+            if not is_transient_kafka_error(exc.args[0]) or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.25)
 
 
 def stable_partition(key: str | None, num_partitions: int = 3) -> int:
@@ -485,14 +543,24 @@ class LocalPartitionedBroker:
 class KafkaKRaftBroker:
     """Live Apache Kafka (KRaft) adapter using confluent-kafka with manual offset commit."""
 
-    def __init__(self, bootstrap_servers: str) -> None:
+    def __init__(
+        self,
+        bootstrap_servers: str,
+        instance_id: str | None = None,
+        flush_timeout_s: float = 60.0,
+    ) -> None:
         from confluent_kafka import Producer
 
         self.bootstrap_servers = bootstrap_servers
+        # Static group membership: a restarted consumer gets its partitions back at once
+        # instead of waiting for the dead member's session to time out
+        self.instance_id = instance_id
+        # Must outlast a leader election, or losing one broker looks like losing data
+        self.flush_timeout_s = flush_timeout_s
         self._delivery_errors: list[str] = []
         self._producer = Producer(
             {
-                "bootstrap.servers": bootstrap_servers,
+                **kafka_client_config(bootstrap_servers),
                 "acks": "all",
                 "enable.idempotence": True,
                 "linger.ms": 5,
@@ -502,22 +570,33 @@ class KafkaKRaftBroker:
             }
         )
         self._consumers: dict[tuple[str, str], object] = {}
+        self._observers: dict[str, object] = {}
 
     def _on_delivery(self, err: object, msg: object) -> None:
         if err is not None:
             self._delivery_errors.append(f"Delivery failed for {msg}: {err}")
 
     def ensure_topic(self, topic: str, partitions: int = 3) -> None:
+        from confluent_kafka import KafkaError, KafkaException
         from confluent_kafka.admin import AdminClient, NewTopic
 
-        admin = AdminClient({"bootstrap.servers": self.bootstrap_servers})
-        md = admin.list_topics(timeout=5)
-        if topic not in md.topics:
-            fs = admin.create_topics(
-                [NewTopic(topic, num_partitions=partitions, replication_factor=1)]
-            )
-            for f in fs.values():
-                f.result()
+        admin = AdminClient(kafka_client_config(self.bootstrap_servers))
+        md = admin.list_topics(timeout=10)
+        if topic in md.topics:
+            return
+        replicas = min(3, len(md.brokers))
+        # With 3 replicas, 2 must confirm each write: one broker can die without losing it
+        config = {"min.insync.replicas": "2"} if replicas == 3 else {}
+        new_topic = NewTopic(
+            topic, num_partitions=partitions, replication_factor=replicas, config=config
+        )
+        for future in admin.create_topics([new_topic]).values():
+            try:
+                future.result()
+            except KafkaException as exc:
+                # Another process created it between our check and our request
+                if exc.args[0].code() != KafkaError.TOPIC_ALREADY_EXISTS:
+                    raise
 
     def produce(
         self,
@@ -544,7 +623,7 @@ class KafkaKRaftBroker:
         return (partition if partition is not None else -1, -1)
 
     def flush(self) -> None:
-        remaining = self._producer.flush(10)
+        remaining = self._producer.flush(self.flush_timeout_s)
         if remaining > 0:
             raise RuntimeError(f"Kafka flush timed out with {remaining} undelivered messages")
         if self._delivery_errors:
@@ -552,21 +631,40 @@ class KafkaKRaftBroker:
             self._delivery_errors.clear()
             raise RuntimeError(f"Kafka delivery errors: {errors[:5]}")
 
+    def _get_observer(self, group_id: str):
+        """A client that can read (or reset) a group's offsets without being a member of it.
+
+        `subscribe()` alone joins the group, so a monitor that subscribed would take partitions
+        away from the running consumer.
+        """
+        from confluent_kafka import Consumer
+
+        if group_id not in self._observers:
+            self._observers[group_id] = Consumer(
+                {
+                    **kafka_client_config(self.bootstrap_servers),
+                    "group.id": group_id,
+                    "enable.auto.commit": False,
+                }
+            )
+        return self._observers[group_id]
+
     def _get_consumer(self, topic: str, group_id: str):
         from confluent_kafka import Consumer
 
         ck = (topic, group_id)
         if ck not in self._consumers:
-            c = Consumer(
-                {
-                    "bootstrap.servers": self.bootstrap_servers,
-                    "group.id": group_id,
-                    "enable.auto.commit": False,
-                    "auto.offset.reset": "earliest",
-                    "enable.partition.eof": False,
-                    "session.timeout.ms": 15000,
-                }
-            )
+            config = {
+                **kafka_client_config(self.bootstrap_servers),
+                "group.id": group_id,
+                "enable.auto.commit": False,
+                "auto.offset.reset": "earliest",
+                "enable.partition.eof": False,
+                "session.timeout.ms": 15000,
+            }
+            if self.instance_id:
+                config["group.instance.id"] = self.instance_id
+            c = Consumer(config)
             c.subscribe([topic])
             self._consumers[ck] = c
         return self._consumers[ck]
@@ -586,7 +684,7 @@ class KafkaKRaftBroker:
                 continue
             err = m.error()
             if err is not None:
-                if err.retriable():
+                if is_transient_kafka_error(err):
                     continue
                 raise RuntimeError(f"Kafka consumer error on {topic}: {err}")
             out.append(self._to_message(m))
@@ -610,21 +708,29 @@ class KafkaKRaftBroker:
 
         consumer = self._get_consumer(topic, group_id)
         tps = [TopicPartition(topic, p, off) for p, off in offsets.items()]
-        consumer.commit(offsets=tps, asynchronous=False)
+        retry_transient(lambda: consumer.commit(offsets=tps, asynchronous=False))
 
     def seek_offsets(self, topic: str, group_id: str, offsets: dict[int, int]) -> None:
         from confluent_kafka import TopicPartition
 
-        consumer = self._get_consumer(topic, group_id)
         tps = [TopicPartition(topic, p, off) for p, off in offsets.items()]
+        consumer = self._consumers.get((topic, group_id))
+        if consumer is None:
+            # Kafka refuses this while the group has running members, which is what we want:
+            # stop the consumer before moving its offsets
+            self._get_observer(group_id).commit(offsets=tps, asynchronous=False)
+            return
         consumer.commit(offsets=tps, asynchronous=False)
         for tp in tps:
             consumer.seek(tp)
 
     def get_lag(self, topic: str, group_id: str) -> dict[int, int]:
+        return retry_transient(lambda: self._get_lag_once(topic, group_id))
+
+    def _get_lag_once(self, topic: str, group_id: str) -> dict[int, int]:
         from confluent_kafka import TopicPartition
 
-        consumer = self._get_consumer(topic, group_id)
+        consumer = self._get_observer(group_id)
         lag: dict[int, int] = {}
         md = consumer.list_topics(topic, timeout=5)
         if topic not in md.topics:
@@ -643,7 +749,7 @@ class KafkaKRaftBroker:
 
         inspector = Consumer(
             {
-                "bootstrap.servers": self.bootstrap_servers,
+                **kafka_client_config(self.bootstrap_servers),
                 "group.id": f"inspector-{os.getpid()}-{int(time.time() * 1000)}",
                 "enable.auto.commit": False,
                 "auto.offset.reset": "earliest",
@@ -688,6 +794,7 @@ class KafkaKRaftBroker:
         try:
             self.flush()
         finally:
-            for consumer in self._consumers.values():
+            for consumer in (*self._consumers.values(), *self._observers.values()):
                 consumer.close()
             self._consumers.clear()
+            self._observers.clear()

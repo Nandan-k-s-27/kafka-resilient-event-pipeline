@@ -5,12 +5,30 @@ from __future__ import annotations
 import json
 import random
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from pipeline.broker import BrokerClient, LocalPartitionedBroker
 from pipeline.models import ALLOWED_EVENT_TYPES
+from pipeline.schema_registry import register_schema_with_registry, serialize_avro_wire
+
+# Turns a valid event into record bytes. The default is JSON; see `avro_encoder` for Avro.
+Encoder = Callable[[dict[str, Any]], bytes]
+
+
+def json_encoder(event: dict[str, Any]) -> bytes:
+    return json.dumps(event, separators=(",", ":")).encode("utf-8")
+
+
+def avro_encoder(registry_url: str, subject: str, schema: dict[str, Any]) -> Encoder:
+    """Register `schema` (the registry refuses a breaking one) and frame events with its id."""
+    schema_id = register_schema_with_registry(
+        registry_url, subject, schema, compatibility="BACKWARD_TRANSITIVE"
+    )
+    return lambda event: serialize_avro_wire(event, schema, schema_id)
+
 
 EVENT_TYPES = sorted(ALLOWED_EVENT_TYPES)
 CURRENCIES = ["USD", "INR", "EUR", "GBP"]
@@ -142,6 +160,8 @@ def replay_events(
     schema_version: int = 1,
     seed: int = 42,
     batch_size: int = 500,
+    encode: Encoder = json_encoder,
+    first_seq: int = 1,
 ) -> dict[str, Any]:
     """Produce a controlled stream with deterministic fault injection.
 
@@ -174,8 +194,8 @@ def replay_events(
     malformed_count = 0
     late_count = 0
     poison_breakdown: dict[str, int] = {}
-    seq = 1
-    malformed_seq = 0
+    seq = first_seq  # event ids are derived from this, so separate runs need separate ranges
+    malformed_seq = first_seq - 1
 
     t_start = time.perf_counter()
     pending_batch: list[tuple[str | None, bytes]] = []
@@ -223,12 +243,12 @@ def replay_events(
                 evt = build_valid_event(
                     seq=seq,
                     rng=rng,
-                    base_ts=base_ts + timedelta(milliseconds=min(seq, 10_000)),
+                    base_ts=base_ts + timedelta(milliseconds=min(idx + 1, 10_000)),
                     schema_version=schema_version,
                     late_beyond_watermark=is_late,
                     produced_at=send_now,
                 )
-                raw_bytes = json.dumps(evt, separators=(",", ":")).encode("utf-8")
+                raw_bytes = encode(evt)
                 key = evt["order_id"]
                 pending_batch.append((key, raw_bytes))
                 if len(valid_history) < 2000:

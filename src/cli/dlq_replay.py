@@ -27,9 +27,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from pipeline.broker import BrokerClient, KafkaKRaftBroker, LocalPartitionedBroker  # noqa: E402
 from pipeline.models import DeadLetterEnvelope, OrderEvent  # noqa: E402
+from pipeline.serde import EventDecoder, UndecodableEvent  # noqa: E402
 from pipeline.sink import PostgresMergeSink, SinkBackend, SqliteMergeSink  # noqa: E402
 
-app = typer.Typer(help="Inspect and replay poison messages from orders.events.dlq")
+# Locals stay out of tracebacks: they hold the database password
+app = typer.Typer(
+    help="Inspect and replay poison messages from orders.events.dlq", pretty_exceptions_show_locals=False
+)
 console = Console()
 
 
@@ -56,6 +60,7 @@ def _parse_envelope(value: bytes) -> DeadLetterEnvelope | None:
 def repair_dlq_payload(
     envelope: DeadLetterEnvelope,
     patch_map: dict[str, dict[str, Any]] | None = None,
+    decoder: EventDecoder | None = None,
 ) -> tuple[dict[str, Any] | None, str]:
     """Attempt deterministic, non-fabricating repair on known recoverable poison formats.
 
@@ -75,13 +80,9 @@ def repair_dlq_payload(
         return None, f"requires_manual_patch ({envelope.error_code})"
 
     try:
-        raw_bytes = base64.b64decode(envelope.raw_payload_b64)
-        obj = json.loads(raw_bytes.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
+        obj = (decoder or EventDecoder()).decode(base64.b64decode(envelope.raw_payload_b64))
+    except (ValueError, UndecodableEvent):
         return None, "unparseable_raw_payload"
-
-    if not isinstance(obj, dict):
-        return None, "payload_root_not_object"
 
     repairs: list[str] = []
 
@@ -124,6 +125,7 @@ def replay_dlq_messages(
     error_code_filter: str | None = None,
     limit: int | None = None,
     patch_map: dict[str, dict[str, Any]] | None = None,
+    decoder: EventDecoder | None = None,
 ) -> dict[str, Any]:
     """Read DLQ envelopes, repair recoverable payloads, re-publish idempotently, and audit."""
     dlq_msgs = broker.read_all_messages(dlq_topic)
@@ -158,7 +160,11 @@ def replay_dlq_messages(
 
         considered += 1
         seen.add(env.dlq_id)
-        fixed, reason = repair_dlq_payload(env, patch_map=patch_map) if repair else (None, "repair_disabled")
+        fixed, reason = (
+            repair_dlq_payload(env, patch_map=patch_map, decoder=decoder)
+            if repair
+            else (None, "repair_disabled")
+        )
         if fixed is None:
             unrecoverable_count += 1
             if not dry_run:
@@ -279,6 +285,7 @@ def replay(
     limit: int | None = typer.Option(None, help="Max messages to process in this invocation"),
     force: bool = typer.Option(False, help="Re-replay even if already marked REPLAYED"),
     dry_run: bool = typer.Option(False),
+    registry_url: str | None = typer.Option(None, help="Schema Registry, needed to repair Avro events"),
 ) -> None:
     """Repair and replay recoverable DLQ poison messages back into the primary topic."""
     patch_map = json.loads(patch_file.read_text(encoding="utf-8")) if patch_file else None
@@ -297,6 +304,7 @@ def replay(
             error_code_filter=error_code,
             limit=limit,
             patch_map=patch_map,
+            decoder=EventDecoder(registry_url),
         )
     finally:
         sink.close()

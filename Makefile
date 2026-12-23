@@ -1,4 +1,4 @@
-.PHONY: schema-check schema-register chaos dlq-inspect freshness test docker-up docker-down
+.PHONY: schema-check schema-register chaos chaos-live benchmark dlq-inspect freshness test docker-up docker-observability docker-down
 
 ifeq ($(OS),Windows_NT)
 	PYTHON := .venv/Scripts/python.exe
@@ -16,6 +16,20 @@ schema-register:
 chaos:
 	$(PYTHON) scripts/run_chaos_suite.py
 
+# Needs the live cluster: make docker-up. One at a time, because drills break shared services.
+chaos-live:
+	$(PYTHON) -m chaos.drill_1_kill_sinks
+	$(PYTHON) -m chaos.drill_2_lose_broker
+	$(PYTHON) -m chaos.drill_3_destination_down
+	$(PYTHON) -m chaos.drill_4_poison_event
+	$(PYTHON) -m chaos.drill_5_replay_dlq
+	$(PYTHON) -m chaos.drill_6_registry_down
+	$(PYTHON) -m chaos.report
+
+benchmark:
+	$(PYTHON) -m chaos.benchmark
+	$(PYTHON) -m chaos.report
+
 dlq-inspect:
 	$(PYTHON) src/cli/dlq_replay.py inspect --broker-dir .local_broker/chaos_runs/chaos3_malformed_dlq/broker --db-path .local_broker/chaos_runs/chaos3_malformed_dlq/events_sink.db
 
@@ -28,5 +42,8 @@ test:
 docker-up:
 	docker compose up -d
 
+docker-observability:
+	docker compose --profile observability up -d
+
 docker-down:
-	docker compose down -v
+	docker compose --profile registry --profile observability down -v

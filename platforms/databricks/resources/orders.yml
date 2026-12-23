@@ -1,0 +1,37 @@
+resources:
+  schemas:
+    orders:
+      catalog_name: ${var.catalog}
+      name: ${var.schema}
+      comment: Order events from Kafka
+
+  volumes:
+    landing:
+      catalog_name: ${var.catalog}
+      schema_name: ${resources.schemas.orders.name}
+      name: landing
+      volume_type: MANAGED
+      comment: Avro files written by the databricks-files sink
+
+  jobs:
+    ingest_orders:
+      name: ingest-orders
+      max_concurrent_runs: 1
+      # Serverless accepts only Trigger.AvailableNow, so a schedule replaces a running stream.
+      # Paused by default, so that deploying does not start spending.
+      schedule:
+        quartz_cron_expression: "0 */5 * * * ?"
+        timezone_id: UTC
+        pause_status: PAUSED
+      tasks:
+        - task_key: ingest
+          environment_key: default
+          spark_python_task:
+            python_file: ../src/ingest_orders.py
+            parameters:
+              - --schema=${var.catalog}.${resources.schemas.orders.name}
+              - --volume=/Volumes/${var.catalog}/${resources.schemas.orders.name}/${resources.volumes.landing.name}
+      environments:
+        - environment_key: default
+          spec:
+            environment_version: "4"

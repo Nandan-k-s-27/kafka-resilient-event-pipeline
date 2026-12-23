@@ -19,6 +19,7 @@ from pydantic import ValidationError
 from pipeline.broker import BrokerClient, BrokerMessage
 from pipeline.metrics import PipelineMetrics
 from pipeline.models import DeadLetterEnvelope, OrderEvent, make_dlq_id  # noqa: E402
+from pipeline.serde import EventDecoder, UndecodableEvent
 from pipeline.sink import SinkBackend
 
 
@@ -50,6 +51,7 @@ class ResilientOrderConsumer:
         retry_backoff_s: float = 0.05,
         allow_late_dlq_replay: bool = True,
         metrics: PipelineMetrics | None = None,
+        decoder: EventDecoder | None = None,
     ) -> None:
         self.broker = broker
         self.sink = sink
@@ -63,7 +65,8 @@ class ResilientOrderConsumer:
         self.max_db_retries = max_db_retries
         self.retry_backoff_s = retry_backoff_s
         self.allow_late_dlq_replay = allow_late_dlq_replay
-        self.metrics = metrics if metrics is not None else PipelineMetrics()
+        self.metrics = metrics if metrics is not None else PipelineMetrics(sink=sink.name)
+        self.decoder = decoder if decoder is not None else EventDecoder()
 
         # Reload persisted watermarks so crash/rebalance never resets event-time state
         self.partition_max_event_ts: dict[int, datetime] = self.sink.load_watermarks(
@@ -82,11 +85,8 @@ class ResilientOrderConsumer:
         dlq_id = make_dlq_id(msg.topic, msg.partition, msg.offset)
 
         try:
-            decoded_str = msg.value_bytes.decode("utf-8")
-            obj = json.loads(decoded_str)
-            if not isinstance(obj, dict):
-                raise ValueError("Payload root is not a JSON object")
-        except (ValueError, RecursionError) as exc:
+            obj = self.decoder.decode(msg.value_bytes)
+        except UndecodableEvent as exc:
             return (
                 None,
                 None,
@@ -96,7 +96,7 @@ class ResilientOrderConsumer:
                     original_partition=msg.partition,
                     original_offset=msg.offset,
                     raw_payload_b64=raw_b64,
-                    error_code="MALFORMED_JSON",
+                    error_code=exc.error_code,
                     error_message=str(exc),
                 ),
             )
@@ -138,6 +138,7 @@ class ResilientOrderConsumer:
                     watermarks=next_watermarks,
                 )
             except Exception as exc:
+                self.metrics.commit_failures += 1
                 if not _is_transient_sink_error(exc) or attempt >= self.max_db_retries:
                     raise
                 self.metrics.retries_total += 1
@@ -255,6 +256,8 @@ class ResilientOrderConsumer:
 
         # Advance in-memory watermark ONLY after the DB transaction durably commits
         self.partition_max_event_ts = next_watermarks
+        for partition, event_ts in next_watermarks.items():
+            self.metrics.record_watermark(partition, event_ts)
 
         # 2. Emit ONLY newly quarantined late events to their original partition on the late topic
         newly_quarantined_set = set(commit_res.newly_quarantined_ids)

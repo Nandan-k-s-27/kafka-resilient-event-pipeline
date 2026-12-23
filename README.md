@@ -1,60 +1,118 @@
-# Kafka Resilient Event Pipeline (KRaft + Schema Registry + Idempotent MERGE + Chaos Suite)
+# Kafka Resilient Event Pipeline
 
-Production-style streaming event ingestion pipeline running Apache Kafka in **KRaft mode** (3 partitions, zero ZooKeeper), **Confluent Schema Registry (`BACKWARD` / `BACKWARD_TRANSITIVE` compatibility + GitHub Actions PR gate)**, a **manual-offset consumer** with **atomic idempotent `MERGE` writes**, **persisted 10-minute event-time watermarks with future clock-skew protection**, **Dead-Letter Queue (DLQ) with safe idempotent repair & replay**, **Prometheus lag/latency/conservation metrics + alert rules**, and **4 automated chaos benchmarks**.
+Orders arrive on Kafka and must reach several destinations **with nothing lost and nothing counted twice**,
+even when a process is killed mid-write, a broker dies, or a destination is down. This repository does
+that for Postgres, Snowflake, Databricks and Microsoft Fabric, and has the chaos drills that check it.
 
----
+**What has been tested against what:** Kafka, Postgres, Schema Registry and the monitoring stack are real.
+The Snowflake, Databricks and Fabric sinks are written against the vendors' SDKs but have **only run
+against local stand-ins**, not the cloud services.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    P["Replay Producer (JSONL Log or Controlled Fault Injection)"] --> SR["Schema Registry (BACKWARD Gate)"]
-    SR --> K["Kafka KRaft Topic: orders.events.v1 (3 Partitions)"]
-    K --> C["Manual-Offset Consumer (Retries + 10m Watermark + +5m Skew Guard)"]
-    C -->|"Valid & Within Watermark"| M["Postgres 16 MERGE INTO / SQLite WAL UPSERT (Atomic TX)"]
-    C -->|"Persisted State"| W["consumer_watermarks (Crash-Safe Per Partition)"]
-    C -->|"Older Than 10m Watermark"| L["Late Quarantine (orders.events.late + late_events_quarantine)"]
-    C -->|"Malformed / Schema / Future Skew"| D["Dead-Letter Topic (orders.events.dlq)"]
-    D --> CLI["dlq_replay.py (Inspect, Patch, Safe Repair & Idempotent Replay)"]
-    CLI --> K
-    C --> MET["Prometheus /metrics (:9108) + alerts.yml + Read-Only freshness_check.py"]
+  P["Producer<br/>JSON or Avro"] --> T[["orders.events.v1<br/>3 partitions, 3 replicas"]]
+  SR["Schema Registry<br/>BACKWARD_TRANSITIVE"] -.-> P
+  T --> C["Core consumer<br/>manual offsets, watermarks"]
+  C --> PG[("Postgres<br/>MERGE on event_id")]
+  C -->|"poison events"| D[["orders.events.dlq"]]
+  C -->|"older than 10 min"| L[["orders.events.late"]]
+  D --> R["Repair and replay CLI"] --> T
+  T --> S1["Snowflake sink<br/>one channel per partition"] --> SF[("Snowflake")]
+  T --> S2["Databricks sink<br/>volume files or Zerobus"] --> DL[("Delta table")]
+  T --> S3["Fabric sink<br/>Eventstream"] --> EH[("Eventhouse")]
+  C & S1 & S2 & S3 -.-> M["Prometheus"] -.-> G["Grafana and Alertmanager"]
 ```
 
----
+Each destination has its own consumer group, so a slow or broken one falls behind alone.
 
-## Components
+Delivery is at-least-once, and the write ignores repeats. Where the destination can store the Kafka
+offset with the data (Snowflake, volume files), the sink resumes from there, so the two cannot disagree.
+Guarantees and limits per destination: [`docs/delivery-semantics.md`](docs/delivery-semantics.md).
 
-| Component | Path | Responsibility |
-| :--- | :--- | :--- |
-| KRaft Cluster & Stack | [`docker-compose.yml`](docker-compose.yml) | Kafka KRaft (3 partitions), Schema Registry (`BACKWARD`), Postgres 16 (named volume), Prometheus + alert rules |
-| Avro Schemas | [`schemas/`](schemas/) | `order_event_v1.avsc`, compatible `v2` (nullable default + region), breaking `v2` (type change + required field) |
-| Schema CI Gate | [`.github/workflows/schema_ci.yml`](.github/workflows/schema_ci.yml) | Parses all `.avsc` with `fastavro`, checks `BACKWARD` & `BACKWARD_TRANSITIVE`, gates PR edits against `main`, validates YAML, runs `pytest` against a PostgreSQL 16 service |
-| Schema Registrar | [`scripts/register_schemas.py`](scripts/register_schemas.py) | Sets subject compatibility and registers Avro schema on live Confluent Schema Registry |
-| Dual-Mode Broker | [`src/pipeline/broker.py`](src/pipeline/broker.py) | Live `KafkaKRaftBroker` (`confluent-kafka`, `acks=all`, idempotent producer, delivery error checks) + thread-safe `LocalPartitionedBroker` (3-partition WAL, fair work-conserving polling, O(1) offset caching) |
-| Event Contracts | [`src/pipeline/models.py`](src/pipeline/models.py) | Strict `OrderEvent` validation (rejects `bool`/coerced ints, blank IDs, non-alpha currencies, naive timestamps), deterministic `make_dlq_id`, fixed-width UTC helpers |
-| Replay Producer | [`src/pipeline/producer.py`](src/pipeline/producer.py) | Synthetic fault-injected stream (exact or probabilistic rates, 6 poison modes) + real JSONL log replay (`replay_events_from_jsonl`) |
-| Resilient Consumer | [`src/pipeline/consumer.py`](src/pipeline/consumer.py) | Manual offset commit AFTER atomic DB commit + DLQ/late flush, persisted watermarks, +5m future clock-skew guard, exponential backoff retries, hard-kill chaos hook (`os._exit(137)`) |
-| Idempotent Sinks | [`src/pipeline/sink.py`](src/pipeline/sink.py) | PostgreSQL 16 temp-staged set-based `MERGE INTO` + thread-safe SQLite WAL `ON CONFLICT` (`commit_batch` covers events + late quarantine + watermarks in 1 TX) |
-| Postgres Schema | [`sql/postgres_init.sql`](sql/postgres_init.sql) | `processed_events`, `late_events_quarantine`, `consumer_watermarks`, `dlq_replay_audit` aligned with `sink.py` |
-| Pipeline CLI | [`src/cli/pipeline_cli.py`](src/cli/pipeline_cli.py) | Unified `produce`, `consume` (with `--metrics-port 9108`), `seek` (offset replay), and `status` commands |
-| DLQ Replay CLI | [`src/cli/dlq_replay.py`](src/cli/dlq_replay.py) | `inspect` (with audit status) and idempotent `replay` (`--patch-file`, `--dlq-id`, `--error-code`, `--dry-run`, `--force`) |
-| Freshness SLA Monitor | [`src/monitoring/freshness_check.py`](src/monitoring/freshness_check.py) | Read-only lag, partition skew, sink staleness, and pending DLQ SLA checks (exit `2` on breach, optional `--webhook-url`) |
-| Prometheus Alerts | [`monitoring/alerts.yml`](monitoring/alerts.yml) | Alert rules for lag, partition skew, staleness, DLQ spikes, p99 latency > 2s, and row conservation breaks |
-| Sample Event Log | [`examples/sample_orders.jsonl`](examples/sample_orders.jsonl) | 12-line realistic log with v1+v2 events, duplicates, IST `+05:30` timestamps, late events, and poison pills |
-| Chaos Benchmark Suite | [`scripts/run_chaos_suite.py`](scripts/run_chaos_suite.py) | Runs all 4 chaos benchmarks + steady-state concurrency test and generates [`CHAOS_LOG.md`](CHAOS_LOG.md) |
+## Chaos drills on a live three-broker cluster
 
----
+<!-- drills:start -->
+| # | Drill | Result | Measured outcome | Recovery |
+|---|---|---|---|---|
+| 1 | Kill every sink at random moments | pass | 40 kills across 4 sinks: nothing lost. No repeats in Postgres, Snowflake or Databricks logic; 154 repeated offsets in the at-least-once Fabric path | 4.28 s |
+| 2 | Kill one of three brokers | pass | 10,500 of 10,500 acknowledged events kept; producer paused 9.03 s | 9.03 s |
+| 3 | Destination stops answering | pass | 60 s outage: Postgres fell 12,041 behind, the other sink at most 194; nothing lost | 5.17 s |
+| 4 | Events that do not decode | pass | 15 of 15 in the DLQ, 0 crashes, later events stored | 1.59 s |
+| 5 | Repair and replay the DLQ, twice | pass | 30 repaired events stored once; second replay sent 0 | 2.53 s |
+| 6 | Schema Registry stops | pass | Running consumers kept working from cached schemas; a new one refused to start | 9.41 s |
+<!-- drills:end -->
 
-## Delivery Guarantees: At-Least-Once vs. Exactly-Once
+Each drill compares the destination with the topic, offset by offset. The table is generated from
+[`chaos/results/`](chaos/results). Two faults these drills exposed are written up in a
+[postmortem](docs/postmortems/2026-12-23-lag-check-stole-partitions.md).
 
-This pipeline implements **at-least-once consumption + idempotent `MERGE` sinks** (yielding **effectively-once state** in the warehouse) rather than Kafka-only transactional EOS:
+## Benchmarks
 
-| Approach | Strength | Trade-off |
-| :--- | :--- | :--- |
-| **At-least-once + Idempotent `MERGE` (this repo)** | Works across heterogeneous sinks (Postgres, SQLite, warehouses), survives hard kills mid-batch via manual offsets after DB commit, simple replay | Duplicate reads must be tolerated (suppressed by PK `event_id` + UTC `event_ts` guard) |
-| **Kafka Transactions (EOS `read_committed`)** | Atomic read-process-write inside Kafka topics only | Cannot span external DB commits without 2PC / transactional outbox; higher broker coordination latency |
+<!-- benchmark:start -->
+Measured 2026-12-23 on 11th Gen Intel(R) Core(TM) i5-1135G7 @ 2.40GHz, 8 threads. Kafka 4.4.0, 3 brokers, 3 partitions, replication factor 3, one consumer process. Everything, brokers included, shared this one machine.
 
----
+| Destination | Load | Events | Events/s | p50 | p95 | p99 | Message size |
+|---|---|---|---|---|---|---|---|
+| Postgres | steady, 500/s offered | 7,500 | 498 | 248 ms | 1,340 ms | 1,941 ms | 305 bytes |
+| Postgres | burst from a backlog | 15,000 | 4,638 | 2,148 ms | 3,333 ms | 3,368 ms | 305 bytes |
+| Databricks volume sink (local folder) | steady, 500/s offered | 7,500 | 500 | 202 ms | 880 ms | 1,180 ms | 305 bytes |
+| Databricks volume sink (local folder) | burst from a backlog | 15,000 | 5,106 | 1,678 ms | 1,894 ms | 1,914 ms | 305 bytes |
+<!-- benchmark:end -->
+
+How to read these, and the older **local fallback figures that involved no broker**:
+[`docs/benchmarks.md`](docs/benchmarks.md).
+
+## Run it
+
+```bash
+pip install -e ".[dev]"
+docker compose up -d                                  # 3 brokers + Postgres, about 1.5 GB of memory
+export BOOTSTRAP=localhost:9092,localhost:9093,localhost:9094
+
+python src/cli/pipeline_cli.py produce --mode kafka --bootstrap-servers $BOOTSTRAP \
+  --total-events 20000 --rate-eps 300 --duplicate-rate 0.01 --malformed-rate 0.002
+
+# In a second terminal: the core consumer
+python src/cli/pipeline_cli.py consume --mode kafka --bootstrap-servers $BOOTSTRAP --no-drain \
+  --pg-dsn "postgresql://pipeline:pipeline_password@localhost:5432/events_dw" --metrics-port 9108
+
+# In a third: the Databricks sink, writing to a local folder
+python src/cli/pipeline_cli.py sink databricks-files --mode kafka --bootstrap-servers $BOOTSTRAP \
+  --volume-path ./.local_broker/volume --metrics-port 9110
+```
+
+| To | Do |
+|---|---|
+| See dashboards and alerts | `docker compose --profile observability up -d`, then <http://localhost:3000/d/pipeline> |
+| Send Avro instead of JSON | `docker compose --profile registry up -d`, add `--registry-url http://localhost:8081` to every command |
+| Connect a real cloud destination | [Snowflake](platforms/snowflake/README.md), [Databricks](platforms/databricks/README.md), [Fabric](platforms/fabric/README.md) |
+| Check a destination for missing rows | `python src/cli/pipeline_cli.py reconcile --help` |
+| Replay the dead-letter queue, or handle an alert | [`ops/runbook.md`](ops/runbook.md) |
+| Run the drills | `make chaos-live` (about 12 minutes; they break and restore the local stack) |
+| Run the tests | `pytest` (set `PIPELINE_TEST_PG_DSN` to a **disposable** database to include the Postgres ones) |
+| Work without Docker | Leave out `--mode kafka`: a file-based broker and SQLite take over |
+
+For a broker outside your laptop, set `KAFKA_SECURITY_PROTOCOL`, `KAFKA_SASL_MECHANISM`,
+`KAFKA_SASL_USERNAME`, `KAFKA_SASL_PASSWORD` and, if needed, `KAFKA_SSL_CA_LOCATION`.
+
+## Where things are
+
+| Path | What |
+|---|---|
+| [`src/pipeline/consumer.py`](src/pipeline/consumer.py), [`sink.py`](src/pipeline/sink.py) | Core consumer; Postgres and SQLite `MERGE` |
+| [`src/pipeline/sinks/`](src/pipeline/sinks) | Cloud sinks and the runner they share |
+| [`src/pipeline/reconcile.py`](src/pipeline/reconcile.py) | Compares a destination with the topic |
+| [`src/cli/`](src/cli) | `pipeline_cli.py` (produce, consume, sink, reconcile, seek, status) and `dlq_replay.py` |
+| [`platforms/`](platforms) | Snowflake SQL, Databricks bundle, Fabric KQL and Eventstream |
+| [`ops/`](ops) | Prometheus rules with tests, Grafana dashboard, Alertmanager, runbook |
+| [`chaos/`](chaos) | Live drills, benchmark, evidence |
+| [`schemas/`](schemas) | Avro contracts, including a breaking one that CI must reject |
+
+**CI** on every pull request: schema compatibility gate, tests, alert-rule tests, and drills 1, 4 and 5 on
+a real cluster. **Nightly:** all drills. **On merge:** cloud deployment, off until you
+[configure it](.github/workflows/deploy.yml).
 
 ## Edge Cases Hardened
 
@@ -73,73 +131,13 @@ This pipeline implements **at-least-once consumption + idempotent `MERGE` sinks*
 - **Redelivery is not lateness**: An already-processed event redelivered after a crash or `seek` counts as a duplicate, even though the persisted watermark has moved past it.
 - **Torn writes & multi-process appends (local WAL)**: Writers take a per-partition file lock and trim a half-written tail; readers ignore it.
 - **Confirmed replay**: A DLQ record is marked `REPLAYED` only after the broker confirms delivery.
+- **Monitoring never joins the group**: Lag is read by a client that does not subscribe, so checking it cannot take partitions away from the running consumer.
+- **Broker restarts are not crashes**: Coordinator changes and leader elections are retried; the client library's own `retriable()` flag does not cover them.
 - **Live gauges**: A long-running consumer refreshes lag every 5s and reports freshness staleness, so the Prometheus alerts can fire. `Ctrl+C`/`SIGTERM` finishes the in-flight batch and exits.
 - **Bounded memory metrics**: Latency percentile tracking uses a bounded `deque(maxlen=50_000)` to prevent unbounded RAM growth in long-running consumers.
 
----
+## What I would change next
 
-## Verified Chaos Results ([`CHAOS_LOG.md`](CHAOS_LOG.md))
-
-> Measured in **local 3-partition WAL + SQLite WAL mode** (Docker daemon was offline during this benchmark run). Run the live KRaft + Postgres 16 stack via `docker compose up -d` and re-benchmark with `pipeline_cli.py --mode kafka` to substitute live-cluster figures.
-
-| Scenario | Verified Outcome |
-| :--- | :--- |
-| 1. Hard-Kill Mid-Batch (`os._exit(137)`) | 500 rows + 3 partition watermarks committed pre-crash, lag `1,500` -> replayed -> **500 dupes suppressed, 1,500 unique rows, 0 duplicates, lag = 0** |
-| 2. Exact 1% Duplicate Injection (5,000 events) | 50 injected, 50 deduped (consumer + DB audit), **`p50 = 709.0 ms`, `p99 = 1,074.4 ms`**, conservation = `True` |
-| 3. Exact 0.1% Poison Pills + Future Skew + Watermark (10,000 events) | 10 routed to DLQ (6 poison modes incl. `+24h` skew), 6 repaired & replayed, 4 audited `UNRECOVERABLE`, 2nd replay skipped 6 (0 republished), 50 late quarantined, `watermark_protected_from_future_skew = True` |
-| 4A. Concurrent Steady-State Stream (4,500 events) | **1,266.2 events/sec** end-to-end, **`p50 = 1,562.9 ms`, `p99 = 1,959.3 ms` (< 2 s)**, lag = `0` |
-| 4B. 10x Backlog Burst Drain Ceiling (15,000 events) | **3,117.9 events/sec** single-worker catch-up drain, peak lag `15,000` -> `0`, backlog `p99 = 4,944.6 ms`, freshness = `OK` |
-
-### Verified Resume Line (Local WAL Benchmark)
-> Built a Kafka (KRaft)-compatible event pipeline with Avro `BACKWARD`/`BACKWARD_TRANSITIVE` schema-registry CI gates, manual-offset atomic idempotent `MERGE` writes, persisted 10-minute watermarks, and an idempotent DLQ replay CLI: drained a 15k-event 10x burst at **3.1k events/sec** (steady-state **1.3k events/sec** at **p99 = 1.96 s** locally) and recovered a mid-batch `os._exit(137)` kill via offset replay with **zero duplicate rows**.
-
----
-
-## Quickstart
-
-### Local WAL Mode (No Docker Required)
-```bash
-# 1. Verify Schema Registry BACKWARD + BACKWARD_TRANSITIVE CI gates
-.venv/Scripts/python.exe scripts/check_schema_compatibility.py \
-  --baseline schemas/order_event_v1.avsc \
-  --candidate schemas/order_event_v2_compatible.avsc
-
-# Confirm breaking schema fails with exit code 1
-.venv/Scripts/python.exe scripts/check_schema_compatibility.py \
-  --baseline schemas/order_event_v1.avsc \
-  --candidate schemas/order_event_v2_breaking.avsc
-
-# 2. Replay the bundled real JSONL event log & consume it
-.venv/Scripts/python.exe src/cli/pipeline_cli.py produce \
-  --input-file examples/sample_orders.jsonl --broker-dir .local_broker/demo
-.venv/Scripts/python.exe src/cli/pipeline_cli.py consume \
-  --broker-dir .local_broker/demo --db-path .local_broker/demo/events.db
-
-# 3. Inspect & idempotently replay DLQ poison pills
-.venv/Scripts/python.exe src/cli/dlq_replay.py inspect \
-  --broker-dir .local_broker/demo --db-path .local_broker/demo/events.db
-.venv/Scripts/python.exe src/cli/dlq_replay.py replay \
-  --broker-dir .local_broker/demo --db-path .local_broker/demo/events.db --dry-run
-
-# 4. Run all 4 chaos benchmarks -> regenerates CHAOS_LOG.md
-.venv/Scripts/python.exe scripts/run_chaos_suite.py
-
-# 5. Check freshness SLA & run the test suite (install first: pip install -e ".[dev]")
-.venv/Scripts/python.exe src/monitoring/freshness_check.py \
-  --broker-dir .local_broker/chaos_runs/chaos4_10x_burst/broker \
-  --db-path .local_broker/chaos_runs/chaos4_10x_burst/events_sink.db
-.venv/Scripts/python.exe -m pytest
-# PostgreSQL sink tests are skipped unless you point them at a DISPOSABLE database (they truncate it):
-#   PIPELINE_TEST_PG_DSN="postgresql://user:password@localhost:5432/scratch_db"
-```
-
-### Live Docker KRaft Cluster (Kafka + Schema Registry + Postgres 16 + Prometheus)
-```bash
-# Install the project and its drivers: pip install -e ".[dev]"
-docker compose up -d
-python scripts/register_schemas.py --registry-url http://localhost:8081 --subject orders.events.v1-value
-python src/cli/pipeline_cli.py produce --mode kafka --bootstrap-servers localhost:9092 --total-events 5000 --rate-eps 500
-python src/cli/pipeline_cli.py consume --mode kafka --bootstrap-servers localhost:9092 \
-  --pg-dsn "postgresql://pipeline:pipeline_password@localhost:5432/events_dw" \
-  --metrics-port 9108 --no-drain
-```
+- Run the three cloud sinks against the real services and put those numbers in the table above.
+- Fence the volume sink, so that a frozen process waking up late cannot upload an overlapping file.
+- Move the brokers off the machine that runs the load. Here they compete for the same 8 threads.

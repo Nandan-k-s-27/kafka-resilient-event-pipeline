@@ -6,26 +6,33 @@ import json
 import math
 import threading
 import time
+from bisect import bisect_left
 from collections import deque
 from dataclasses import dataclass, field
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 
 DEFAULT_LATENCY_WINDOW = 50_000
+LATENCY_BUCKETS_S = (0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 3.0, 5.0, 10.0, 30.0, 60.0, 300.0)
 
 
 @dataclass
 class PipelineMetrics:
+    sink: str = "postgres"
     rows_in: int = 0
     rows_inserted: int = 0
     rows_updated: int = 0
     duplicates_deduped: int = 0
     dlq_routed: int = 0
     late_quarantined: int = 0
+    # Poison events seen by a cloud sink; the core consumer is the one that sends them to the DLQ
+    skipped: int = 0
     batches_committed: int = 0
     retries_total: int = 0
+    commit_failures: int = 0
     started_at_epoch: float = 0.0
     finished_at_epoch: float = 0.0
     staleness_seconds: float | None = None
@@ -33,10 +40,21 @@ class PipelineMetrics:
     last_sink_write_epoch: float = 0.0
     latencies_ms: deque[float] = field(default_factory=lambda: deque(maxlen=DEFAULT_LATENCY_WINDOW))
     partition_lag: dict[int, int] = field(default_factory=dict)
+    watermarks: dict[int, float] = field(default_factory=dict)
+    latency_buckets: list[int] = field(default_factory=lambda: [0] * len(LATENCY_BUCKETS_S))
+    latency_sum_s: float = 0.0
+    latency_count: int = 0
     _lock: threading.RLock = field(default_factory=threading.RLock, repr=False, compare=False)
 
     def record_batch(
-        self, rows_in: int, inserted: int, updated: int, duplicates: int, late: int, dlq: int
+        self,
+        rows_in: int,
+        inserted: int,
+        updated: int,
+        duplicates: int,
+        late: int,
+        dlq: int,
+        skipped: int = 0,
     ) -> None:
         with self._lock:
             self.rows_in += rows_in
@@ -45,6 +63,7 @@ class PipelineMetrics:
             self.duplicates_deduped += duplicates
             self.late_quarantined += late
             self.dlq_routed += dlq
+            self.skipped += skipped
             if inserted or updated:
                 self.mark_sink_write()
 
@@ -62,6 +81,16 @@ class PipelineMetrics:
     def record_latency(self, value_ms: float) -> None:
         with self._lock:
             self.latencies_ms.append(value_ms)
+            seconds = value_ms / 1000
+            self.latency_sum_s += seconds
+            self.latency_count += 1
+            bucket = bisect_left(LATENCY_BUCKETS_S, seconds)
+            if bucket < len(LATENCY_BUCKETS_S):
+                self.latency_buckets[bucket] += 1
+
+    def record_watermark(self, partition: int, event_ts: datetime) -> None:
+        with self._lock:
+            self.watermarks[partition] = max(self.watermarks.get(partition, 0.0), event_ts.timestamp())
 
     @property
     def total_rows_out(self) -> int:
@@ -71,6 +100,7 @@ class PipelineMetrics:
             + self.duplicates_deduped
             + self.dlq_routed
             + self.late_quarantined
+            + self.skipped
         )
 
     @property
@@ -104,6 +134,7 @@ class PipelineMetrics:
             "duplicates_deduped": self.duplicates_deduped,
             "dlq_routed": self.dlq_routed,
             "late_quarantined": self.late_quarantined,
+            "skipped": self.skipped,
             "total_rows_out": self.total_rows_out,
             "row_conservation_ok": self.conservation_ok,
             "batches_committed": self.batches_committed,
@@ -119,56 +150,60 @@ class PipelineMetrics:
         }
 
     def export_prometheus_text(self) -> str:
-        s = self.to_summary_dict()
+        """Every series carries a `sink` label, so one dashboard covers every destination."""
+        with self._lock:
+            s = self._summary_unlocked()
+            buckets = list(self.latency_buckets)
+            latency_sum, latency_count = self.latency_sum_s, self.latency_count
+            watermarks = dict(self.watermarks)
+        sink = f'sink="{self.sink}"'
+        outcomes = {
+            "written": s["rows_inserted"] + s["rows_updated"],
+            "duplicate": s["duplicates_deduped"],
+            "dlq": s["dlq_routed"],
+            "late": s["late_quarantined"],
+            "skipped": s["skipped"],
+        }
         lines = [
-            "# HELP pipeline_rows_in_total Total messages polled from Kafka",
-            "# TYPE pipeline_rows_in_total counter",
-            f"pipeline_rows_in_total {s['rows_in']}",
-            "# HELP pipeline_rows_inserted_total Unique new events inserted via MERGE",
-            "# TYPE pipeline_rows_inserted_total counter",
-            f"pipeline_rows_inserted_total {s['rows_inserted']}",
-            "# HELP pipeline_rows_updated_total Existing events updated with strictly newer event_ts",
-            "# TYPE pipeline_rows_updated_total counter",
-            f"pipeline_rows_updated_total {s['rows_updated']}",
-            "# HELP pipeline_duplicates_deduped_total Duplicate or stale events suppressed by idempotent MERGE",
-            "# TYPE pipeline_duplicates_deduped_total counter",
-            f"pipeline_duplicates_deduped_total {s['duplicates_deduped']}",
-            "# HELP pipeline_dlq_routed_total Poison messages routed to DLQ",
-            "# TYPE pipeline_dlq_routed_total counter",
-            f"pipeline_dlq_routed_total {s['dlq_routed']}",
-            "# HELP pipeline_late_quarantined_total Events older than 10m watermark quarantined",
-            "# TYPE pipeline_late_quarantined_total counter",
-            f"pipeline_late_quarantined_total {s['late_quarantined']}",
-            "# HELP pipeline_sink_retries_total Transient sink write retries executed",
-            "# TYPE pipeline_sink_retries_total counter",
-            f"pipeline_sink_retries_total {s['retries_total']}",
-            "# HELP pipeline_row_conservation_ok 1 when rows_in equals total_rows_out else 0",
-            "# TYPE pipeline_row_conservation_ok gauge",
-            f"pipeline_row_conservation_ok {1 if s['row_conservation_ok'] else 0}",
-            "# HELP pipeline_throughput_events_per_sec Measured sustained consume rate",
-            "# TYPE pipeline_throughput_events_per_sec gauge",
-            f"pipeline_throughput_events_per_sec {s['throughput_events_per_sec']}",
-            "# HELP pipeline_e2e_latency_ms End-to-end commit latency percentiles in ms",
-            "# TYPE pipeline_e2e_latency_ms gauge",
-            f'pipeline_e2e_latency_ms{{quantile="0.50"}} {s["e2e_latency_p50_ms"]}',
-            f'pipeline_e2e_latency_ms{{quantile="0.95"}} {s["e2e_latency_p95_ms"]}',
-            f'pipeline_e2e_latency_ms{{quantile="0.99"}} {s["e2e_latency_p99_ms"]}',
-            "# HELP kafka_consumer_lag_total Total uncommitted lag across all partitions",
-            "# TYPE kafka_consumer_lag_total gauge",
-            f"kafka_consumer_lag_total {s['total_consumer_lag']}",
-            "# HELP kafka_consumer_lag Per-partition uncommitted consumer lag",
-            "# TYPE kafka_consumer_lag gauge",
+            "# HELP pipeline_events_total Events processed, by what happened to them",
+            "# TYPE pipeline_events_total counter",
+            *(f'pipeline_events_total{{{sink},outcome="{o}"}} {n}' for o, n in outcomes.items()),
+            "# HELP pipeline_end_to_end_seconds Time from produced_at to a durable write",
+            "# TYPE pipeline_end_to_end_seconds histogram",
         ]
-        for pid, lag_val in sorted(s["partition_lag"].items()):
-            lines.append(f'kafka_consumer_lag{{partition="{pid}"}} {lag_val}')
+        running = 0
+        for bound, count in zip(LATENCY_BUCKETS_S, buckets, strict=True):
+            running += count
+            lines.append(f'pipeline_end_to_end_seconds_bucket{{{sink},le="{bound}"}} {running}')
+        lines += [
+            f'pipeline_end_to_end_seconds_bucket{{{sink},le="+Inf"}} {latency_count}',
+            f"pipeline_end_to_end_seconds_sum{{{sink}}} {latency_sum:.6f}",
+            f"pipeline_end_to_end_seconds_count{{{sink}}} {latency_count}",
+            "# HELP pipeline_commit_failures_total Failed attempts to write to the destination",
+            "# TYPE pipeline_commit_failures_total counter",
+            f"pipeline_commit_failures_total{{{sink}}} {self.commit_failures}",
+            "# HELP pipeline_row_conservation_ok 1 when every event read is accounted for",
+            "# TYPE pipeline_row_conservation_ok gauge",
+            f"pipeline_row_conservation_ok{{{sink}}} {1 if s['row_conservation_ok'] else 0}",
+            "# HELP pipeline_consumer_lag Events in the partition not yet stored by this sink",
+            "# TYPE pipeline_consumer_lag gauge",
+            *(
+                f'pipeline_consumer_lag{{{sink},partition="{p}"}} {lag}'
+                for p, lag in sorted(s["partition_lag"].items())
+            ),
+            "# HELP pipeline_watermark_seconds Newest event time stored, as a Unix timestamp",
+            "# TYPE pipeline_watermark_seconds gauge",
+            *(
+                f'pipeline_watermark_seconds{{{sink},partition="{p}"}} {ts:.3f}'
+                for p, ts in sorted(watermarks.items())
+            ),
+        ]
         if s["staleness_seconds"] is not None:
-            lines.extend(
-                [
-                    "# HELP pipeline_freshness_staleness_seconds Seconds since last committed sink write",
-                    "# TYPE pipeline_freshness_staleness_seconds gauge",
-                    f"pipeline_freshness_staleness_seconds {s['staleness_seconds']}",
-                ]
-            )
+            lines += [
+                "# HELP pipeline_freshness_staleness_seconds Seconds since the last stored event",
+                "# TYPE pipeline_freshness_staleness_seconds gauge",
+                f"pipeline_freshness_staleness_seconds{{{sink}}} {s['staleness_seconds']}",
+            ]
         return "\n".join(lines) + "\n"
 
     def persist_snapshot(self, out_path: Path) -> None:

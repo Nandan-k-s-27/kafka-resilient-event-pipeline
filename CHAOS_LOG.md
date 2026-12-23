@@ -1,13 +1,12 @@
 # Kafka Pipeline Chaos Engineering Log (`CHAOS_LOG.md`)
 
+> **Local fallback mode, no broker.** Everything in this file ran on a file-based log and SQLite in one
+> process. These are not Kafka figures. Live-cluster results: [`docs/benchmarks.md`](docs/benchmarks.md).
+
 Measured runs executed end-to-end by `scripts/run_chaos_suite.py` against the local
 3-partition append-only WAL broker (`LocalPartitionedBroker`), manual-offset consumer,
 atomic SQLite WAL idempotent `UPSERT`/`MERGE` sink, persisted 10-minute event-time watermark
 (with +5m future clock-skew guard), and idempotent DLQ replay CLI.
-
-> **Environment note:** These benchmarks ran in local WAL + SQLite mode without a live Docker daemon.
-> Live Docker Compose (Apache Kafka KRaft 7.7.1 + Confluent Schema Registry + PostgreSQL 16 + Prometheus)
-> uses the same `BrokerClient` and `SinkBackend` contracts; run `docker compose up -d` for live-cluster runs.
 
 ## Summary Matrix
 

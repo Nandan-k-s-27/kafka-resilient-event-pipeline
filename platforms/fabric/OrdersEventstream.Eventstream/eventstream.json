@@ -1,0 +1,28 @@
+{
+  "sources": [{ "name": "orders-kafka", "type": "CustomEndpoint", "properties": {} }],
+  "destinations": [
+    {
+      "name": "orders-raw",
+      "type": "Eventhouse",
+      "properties": {
+        "dataIngestionMode": "ProcessedIngestion",
+        "workspaceId": "<WORKSPACE_ID>",
+        "itemId": "<KQL_DATABASE_ID>",
+        "databaseName": "<KQL_DATABASE_NAME>",
+        "tableName": "OrdersRaw",
+        "inputSerialization": { "type": "Json", "properties": { "encoding": "UTF8" } }
+      },
+      "inputNodes": [{ "name": "orders-stream" }]
+    }
+  ],
+  "streams": [
+    {
+      "name": "orders-stream",
+      "type": "DefaultStream",
+      "properties": {},
+      "inputNodes": [{ "name": "orders-kafka" }]
+    }
+  ],
+  "operators": [],
+  "compatibilityLevel": "1.1"
+}

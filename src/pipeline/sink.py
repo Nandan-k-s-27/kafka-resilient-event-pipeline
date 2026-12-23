@@ -40,6 +40,8 @@ class BatchCommitResult:
 
 
 class SinkBackend(Protocol):
+    name: str
+
     def merge_events(self, records: list[dict[str, Any]]) -> MergeBatchStats: ...
     def insert_late_quarantine(self, records: list[dict[str, Any]]) -> int: ...
     def load_watermarks(self, group_id: str, topic: str) -> dict[int, datetime]: ...
@@ -121,6 +123,8 @@ def _dedupe_late_records(records: list[dict[str, Any]]) -> tuple[list[dict[str, 
 
 class SqliteMergeSink:
     """Transactional local WAL sink executing idempotent UPSERT/MERGE on event_id."""
+
+    name = "sqlite"
 
     def __init__(self, db_path: Path, read_only: bool = False) -> None:
         self.db_path = Path(db_path)
@@ -580,6 +584,8 @@ class SqliteMergeSink:
 
 class PostgresMergeSink:
     """Production PostgreSQL 16 sink using temp-staged batched MERGE INTO on event_id."""
+
+    name = "postgres"
 
     def __init__(self, dsn: str) -> None:
         self.dsn = dsn

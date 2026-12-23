@@ -1,0 +1,23 @@
+# Deploy: databricks bundle deploy --target dev --var catalog=<catalog>
+bundle:
+  name: orders-events
+
+include:
+  - resources/*.yml
+
+variables:
+  catalog:
+    description: Unity Catalog catalog to deploy into
+    default: workspace
+  schema:
+    description: Schema for the tables and the landing volume
+    default: orders
+
+targets:
+  dev:
+    default: true
+    mode: development
+  prod:
+    mode: production
+    workspace:
+      root_path: /Workspace/Shared/.bundle/${bundle.name}/${bundle.target}
