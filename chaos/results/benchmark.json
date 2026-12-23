@@ -1,26 +1,26 @@
 {
   "drill": "benchmark",
   "passed": true,
-  "started_at": "2026-12-23T03:56:09+00:00",
-  "duration_s": 59.1,
+  "started_at": "2026-12-23T04:21:42+00:00",
+  "duration_s": 62.0,
   "sinks": {
     "postgres": {
       "steady": {
         "offered_rate": 500,
         "events": 7500,
         "all_stored": true,
-        "events_per_second": 498.4,
-        "p50_ms": 248.418,
-        "p95_ms": 1340.014,
-        "p99_ms": 1940.689
+        "events_per_second": 499.0,
+        "p50_ms": 170.482,
+        "p95_ms": 519.906,
+        "p99_ms": 891.659
       },
       "burst": {
         "events": 15000,
         "all_stored": true,
-        "events_per_second": 4638.2,
-        "p50_ms": 2147.885,
-        "p95_ms": 3333.139,
-        "p99_ms": 3368.381
+        "events_per_second": 6399.3,
+        "p50_ms": 1516.415,
+        "p95_ms": 2339.28,
+        "p99_ms": 2393.916
       },
       "mean_message_bytes": 305,
       "rows": {
@@ -35,18 +35,18 @@
         "offered_rate": 500,
         "events": 7500,
         "all_stored": true,
-        "events_per_second": 500.0,
-        "p50_ms": 201.98,
-        "p95_ms": 879.937,
-        "p99_ms": 1179.725
+        "events_per_second": 503.2,
+        "p50_ms": 195.711,
+        "p95_ms": 460.877,
+        "p99_ms": 843.813
       },
       "burst": {
         "events": 15000,
         "all_stored": true,
-        "events_per_second": 5105.5,
-        "p50_ms": 1678.241,
-        "p95_ms": 1893.777,
-        "p99_ms": 1914.319
+        "events_per_second": 3871.0,
+        "p50_ms": 2478.18,
+        "p95_ms": 2815.518,
+        "p99_ms": 2858.742
       },
       "mean_message_bytes": 305,
       "rows": {

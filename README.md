@@ -36,12 +36,12 @@ Guarantees and limits per destination: [`docs/delivery-semantics.md`](docs/deliv
 <!-- drills:start -->
 | # | Drill | Result | Measured outcome | Recovery |
 |---|---|---|---|---|
-| 1 | Kill every sink at random moments | pass | 40 kills across 4 sinks: nothing lost. No repeats in Postgres, Snowflake or Databricks logic; 154 repeated offsets in the at-least-once Fabric path | 4.28 s |
-| 2 | Kill one of three brokers | pass | 10,500 of 10,500 acknowledged events kept; producer paused 9.03 s | 9.03 s |
-| 3 | Destination stops answering | pass | 60 s outage: Postgres fell 12,041 behind, the other sink at most 194; nothing lost | 5.17 s |
-| 4 | Events that do not decode | pass | 15 of 15 in the DLQ, 0 crashes, later events stored | 1.59 s |
-| 5 | Repair and replay the DLQ, twice | pass | 30 repaired events stored once; second replay sent 0 | 2.53 s |
-| 6 | Schema Registry stops | pass | Running consumers kept working from cached schemas; a new one refused to start | 9.41 s |
+| 1 | Kill every sink at random moments | pass | 40 kills across 4 sinks: nothing lost. No repeats in Postgres, Snowflake or Databricks logic; 294 repeated offsets in the at-least-once Fabric path | 5.14 s |
+| 2 | Kill one of three brokers | pass | 10,500 of 10,500 acknowledged events kept; producer paused 6.77 s | 6.77 s |
+| 3 | Destination stops answering | pass | 60 s outage: Postgres fell 11,894 behind, the other sink at most 109; nothing lost | 5.56 s |
+| 4 | Events that do not decode | pass | 15 of 15 in the DLQ, 0 crashes, later events stored | 1.56 s |
+| 5 | Repair and replay the DLQ, twice | pass | 30 repaired events stored once; second replay sent 0 | 1.95 s |
+| 6 | Schema Registry stops | pass | Running consumers kept working from cached schemas; a new one refused to start | 8.69 s |
 <!-- drills:end -->
 
 Each drill compares the destination with the topic, offset by offset. The table is generated from
@@ -55,10 +55,10 @@ Measured 2026-12-23 on 11th Gen Intel(R) Core(TM) i5-1135G7 @ 2.40GHz, 8 threads
 
 | Destination | Load | Events | Events/s | p50 | p95 | p99 | Message size |
 |---|---|---|---|---|---|---|---|
-| Postgres | steady, 500/s offered | 7,500 | 498 | 248 ms | 1,340 ms | 1,941 ms | 305 bytes |
-| Postgres | burst from a backlog | 15,000 | 4,638 | 2,148 ms | 3,333 ms | 3,368 ms | 305 bytes |
-| Databricks volume sink (local folder) | steady, 500/s offered | 7,500 | 500 | 202 ms | 880 ms | 1,180 ms | 305 bytes |
-| Databricks volume sink (local folder) | burst from a backlog | 15,000 | 5,106 | 1,678 ms | 1,894 ms | 1,914 ms | 305 bytes |
+| Postgres | steady, 500/s offered | 7,500 | 499 | 170 ms | 520 ms | 892 ms | 305 bytes |
+| Postgres | burst from a backlog | 15,000 | 6,399 | 1,516 ms | 2,339 ms | 2,394 ms | 305 bytes |
+| Databricks volume sink (local folder) | steady, 500/s offered | 7,500 | 503 | 196 ms | 461 ms | 844 ms | 305 bytes |
+| Databricks volume sink (local folder) | burst from a backlog | 15,000 | 3,871 | 2,478 ms | 2,816 ms | 2,859 ms | 305 bytes |
 <!-- benchmark:end -->
 
 How to read these, and the older **local fallback figures that involved no broker**:

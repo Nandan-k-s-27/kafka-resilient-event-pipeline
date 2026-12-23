@@ -1,16 +1,16 @@
 {
   "drill": "3_destination_down",
   "passed": true,
-  "started_at": "2026-12-23T03:51:52+00:00",
-  "duration_s": 83.8,
-  "detected_after_s": 2.81,
-  "recovered_after_s": 5.17,
+  "started_at": "2026-12-23T04:24:33+00:00",
+  "duration_s": 81.7,
+  "detected_after_s": 3.05,
+  "recovered_after_s": 5.56,
   "rows_expected": 14100,
   "rows_found": 14100,
   "outage_s": 60,
   "events_per_second": 200,
-  "peak_lag_postgres": 12041,
-  "peak_lag_databricks": 194,
+  "peak_lag_postgres": 11894,
+  "peak_lag_databricks": 109,
   "other_sink_unaffected": true,
   "sinks": {
     "postgres": {

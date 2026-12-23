@@ -1,10 +1,10 @@
 {
   "drill": "5_replay_dlq",
   "passed": true,
-  "started_at": "2026-12-23T03:49:56+00:00",
-  "duration_s": 12.7,
+  "started_at": "2026-12-23T04:26:10+00:00",
+  "duration_s": 9.9,
   "detected_after_s": null,
-  "recovered_after_s": 2.53,
+  "recovered_after_s": 1.95,
   "rows_expected": 2970,
   "rows_found": 2970,
   "dead_letters": 60,
