@@ -69,24 +69,25 @@ How to read these, and the older **local fallback figures that involved no broke
 ```bash
 pip install -e ".[dev]"
 docker compose up -d                                  # 3 brokers + Postgres, about 1.5 GB of memory
-export BOOTSTRAP=localhost:9092,localhost:9093,localhost:9094
+export PIPELINE_BOOTSTRAP_SERVERS=127.0.0.1:9092,127.0.0.1:9093,127.0.0.1:9094
+export PIPELINE_PG_DSN=postgresql://pipeline:pipeline_password@127.0.0.1:5432/events_dw
 
-python src/cli/pipeline_cli.py produce --mode kafka --bootstrap-servers $BOOTSTRAP \
+python src/cli/pipeline_cli.py produce --mode kafka \
   --total-events 20000 --rate-eps 300 --duplicate-rate 0.01 --malformed-rate 0.002
 
-# In a second terminal: the core consumer
-python src/cli/pipeline_cli.py consume --mode kafka --bootstrap-servers $BOOTSTRAP --no-drain \
-  --pg-dsn "postgresql://pipeline:pipeline_password@localhost:5432/events_dw" --metrics-port 9108
+# In a second terminal (same exports): the core consumer
+python src/cli/pipeline_cli.py consume --mode kafka --no-drain --metrics-port 9108
 
 # In a third: the Databricks sink, writing to a local folder
-python src/cli/pipeline_cli.py sink databricks-files --mode kafka --bootstrap-servers $BOOTSTRAP \
+python src/cli/pipeline_cli.py sink databricks-files --mode kafka \
   --volume-path ./.local_broker/volume --metrics-port 9110
 ```
 
 | To | Do |
 |---|---|
 | See dashboards and alerts | `docker compose --profile observability up -d`, then <http://localhost:3000/d/pipeline> |
-| Send Avro instead of JSON | `docker compose --profile registry up -d`, add `--registry-url http://localhost:8081` to every command |
+| Run the core consumer as a container | `docker compose --profile app up -d --build` (the same [image](Dockerfile) runs every sink) |
+| Send Avro instead of JSON | `docker compose --profile registry up -d`, set `PIPELINE_REGISTRY_URL=http://127.0.0.1:8081` |
 | Connect a real cloud destination | [Snowflake](platforms/snowflake/README.md), [Databricks](platforms/databricks/README.md), [Fabric](platforms/fabric/README.md) |
 | Check a destination for missing rows | `python src/cli/pipeline_cli.py reconcile --help` |
 | Replay the dead-letter queue, or handle an alert | [`ops/runbook.md`](ops/runbook.md) |
@@ -110,8 +111,8 @@ For a broker outside your laptop, set `KAFKA_SECURITY_PROTOCOL`, `KAFKA_SASL_MEC
 | [`chaos/`](chaos) | Live drills, benchmark, evidence |
 | [`schemas/`](schemas) | Avro contracts, including a breaking one that CI must reject |
 
-**CI** on every pull request: schema compatibility gate, tests, alert-rule tests, and drills 1, 4 and 5 on
-a real cluster. **Nightly:** all drills. **On merge:** cloud deployment, off until you
+**CI** on every pull request: lint, schema compatibility gate, tests, alert-rule tests, then drills 1, 4 and
+5 and the container image on a real cluster. **Nightly:** all drills. **On merge:** cloud deployment, off until you
 [configure it](.github/workflows/deploy.yml).
 
 ## Edge Cases Hardened
@@ -120,7 +121,7 @@ a real cluster. **Nightly:** all drills. **On merge:** cloud deployment, off unt
 - **Watermark loss on restart**: `consumer_watermarks` persists per-partition `max_event_ts` inside the same DB transaction as event writes and only updates in-memory state after commit succeeds.
 - **Future clock-skew watermark poisoning**: Events > `+5 min` ahead of wall clock are routed to DLQ (`FUTURE_TIMESTAMP_ERROR`) instead of jumping the watermark forward and quarantining valid traffic.
 - **Mixed-timezone out-of-order updates**: Timestamps are normalized to fixed-width UTC (`isoformat(timespec="microseconds")`) before comparison; strictly newer `event_ts` updates *all* mutable columns and increments `update_count`, while equal/older replays preserve payload and `committed_at` (so stale replays never mask dead-producer alerts) and increment `duplicate_count`.
-- **In-batch duplicates on Postgres `MERGE`**: Incoming batches deduplicate on `event_id` before staging so Postgres 16 `MERGE INTO` never raises `CardinalityViolation`, and new/updated/duplicate counts use PK index joins instead of full `SELECT COUNT(*)` table scans.
+- **In-batch duplicates on Postgres `MERGE`**: Incoming batches deduplicate on `event_id` before staging so Postgres `MERGE INTO` never raises `CardinalityViolation`, and new/updated/duplicate counts use PK index joins instead of full `SELECT COUNT(*)` table scans.
 - **Late event routing & replay spam**: Late events route to their true `partition_id` (not a leaked loop variable) and duplicate late events already quarantined are never re-emitted to `orders.events.late`.
 - **Deterministic DLQ IDs & idempotent replay**: `dlq_id = dlq_{topic}_p{partition}_o{offset}` prevents duplicate audit rows on crash retry; running `dlq_replay.py replay` twice skips already-`REPLAYED` messages.
 - **No silent data fabrication**: Recoverable violations (negative amount, missing `customer_id`, lowercase currency) repair deterministically; truncated/non-object JSON and skewed timestamps audit as `UNRECOVERABLE` unless an operator provides `--patch-file`.

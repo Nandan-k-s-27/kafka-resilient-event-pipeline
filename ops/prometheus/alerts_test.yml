@@ -26,6 +26,23 @@ tests:
               summary: snowflake partition 0 is 900 events behind and not catching up
               runbook: ops/runbook.md#sink-falling-behind
 
+  - name: events deleted before they were read page at once
+    interval: 1m
+    input_series:
+      - { series: 'pipeline_events_expired_total{sink="snowflake"}', values: "0x5 60x5" }
+      - { series: 'pipeline_events_expired_total{sink="postgres"}', values: "0x10" }
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: EventsExpired
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: EventsExpired
+        exp_alerts:
+          - exp_labels: { severity: page, sink: snowflake }
+            exp_annotations:
+              summary: "snowflake lost 60 events: retention deleted them before they were read"
+              runbook: ops/runbook.md#events-expired
+
   - name: a process that dies pages; one that never ran does not
     interval: 1m
     input_series:

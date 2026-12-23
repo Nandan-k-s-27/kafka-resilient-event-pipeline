@@ -33,6 +33,9 @@ jobs:
       - name: Install dependencies
         run: pip install -e ".[dev]"
 
+      - name: Lint
+        run: ruff check src chaos scripts tests platforms
+
       - name: Parse every Avro schema with fastavro
         run: |
           python -c "
@@ -82,7 +85,7 @@ jobs:
 
       - name: Validate Compose, Prometheus and Alertmanager config, and test the alert rules
         run: |
-          docker compose --profile registry --profile observability config -q
+          docker compose --profile app --profile registry --profile observability config -q
           docker run --rm -v "$PWD/ops/prometheus:/etc/prometheus:ro" --entrypoint promtool prom/prometheus:v3.17.0 check config /etc/prometheus/prometheus.yml
           docker run --rm -v "$PWD/ops/prometheus:/t:ro" --entrypoint promtool prom/prometheus:v3.17.0 test rules /t/alerts_test.yml
           docker run --rm -v "$PWD/ops/alertmanager:/t:ro" --entrypoint amtool prom/alertmanager:v0.35.1 check-config /t/alertmanager.yml
@@ -112,6 +115,15 @@ jobs:
         run: python -m chaos.drill_4_poison_event
       - name: Drill 5, replay the DLQ twice
         run: python -m chaos.drill_5_replay_dlq
+      - name: Container image, consume from the cluster and stop cleanly
+        run: |
+          docker compose --profile app up -d --build --wait consumer
+          python src/cli/pipeline_cli.py produce --mode kafka --total-events 500 --rate-eps 500
+          stored() { docker compose exec -T postgres psql -U pipeline -d events_dw -tAc "SELECT count(*) FROM processed_events"; }
+          for _ in $(seq 30); do [ "$(stored)" = 500 ] && break; sleep 2; done
+          test "$(stored)" = 500
+          docker compose stop consumer
+          test "$(docker inspect -f '{{.State.ExitCode}}' "$(docker compose ps -aq consumer)")" = 0
       - uses: actions/upload-artifact@v4
         if: always()
         with:

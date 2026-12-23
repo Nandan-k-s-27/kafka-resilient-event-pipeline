@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
+import threading
 import time
 
 from chaos.common import BOOTSTRAP, Run, docker, save, wait_until
 from pipeline.broker import KafkaKRaftBroker, kafka_client_config
 from pipeline.producer import replay_events
-
-import threading
 
 
 class AckRecorder(KafkaKRaftBroker):
@@ -64,7 +63,7 @@ def main(rate_eps: int = 300, seconds: int = 35) -> None:
 
         acks = producer.ack_times
         after_kill = [t for t in acks if t >= killed]
-        stall = max((b - a for a, b in zip([killed, *after_kill], after_kill)), default=None)
+        stall = max((b - a for a, b in zip([killed, *after_kill], after_kill, strict=False)), default=None)
         in_topic = len(run.broker.read_all_messages(run.topic))
         checks = {name: run.check(name) for name in ("postgres", "databricks")}
         producer.close()

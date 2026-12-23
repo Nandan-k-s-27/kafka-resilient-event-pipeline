@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import json
 import math
+import sys
 import threading
 import time
 from bisect import bisect_left
@@ -11,11 +11,13 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 from typing import Any
 
+from pipeline.broker import PartitionOffsets
 
 DEFAULT_LATENCY_WINDOW = 50_000
+# A loop that has not come round for this long is hung, not busy
+HUNG_AFTER_S = 300.0
 LATENCY_BUCKETS_S = (0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 3.0, 5.0, 10.0, 30.0, 60.0, 300.0)
 
 
@@ -33,6 +35,9 @@ class PipelineMetrics:
     batches_committed: int = 0
     retries_total: int = 0
     commit_failures: int = 0
+    # Deleted by the topic's retention before this consumer read them: real data loss
+    events_expired: int = 0
+    last_beat: float | None = None
     started_at_epoch: float = 0.0
     finished_at_epoch: float = 0.0
     staleness_seconds: float | None = None
@@ -40,6 +45,7 @@ class PipelineMetrics:
     last_sink_write_epoch: float = 0.0
     latencies_ms: deque[float] = field(default_factory=lambda: deque(maxlen=DEFAULT_LATENCY_WINDOW))
     partition_lag: dict[int, int] = field(default_factory=dict)
+    _expired_up_to: dict[int, int] = field(default_factory=dict)
     watermarks: dict[int, float] = field(default_factory=dict)
     latency_buckets: list[int] = field(default_factory=lambda: [0] * len(LATENCY_BUCKETS_S))
     latency_sum_s: float = 0.0
@@ -87,6 +93,34 @@ class PipelineMetrics:
             bucket = bisect_left(LATENCY_BUCKETS_S, seconds)
             if bucket < len(LATENCY_BUCKETS_S):
                 self.latency_buckets[bucket] += 1
+
+    def beat(self) -> None:
+        self.last_beat = time.monotonic()
+
+    @property
+    def hung(self) -> bool:
+        return self.last_beat is not None and time.monotonic() - self.last_beat > HUNG_AFTER_S
+
+    def record_offsets(self, offsets: dict[int, PartitionOffsets]) -> None:
+        """Update the lag, and count events that retention deleted before they were read.
+
+        Kafka gives no error in that case: the consumer just continues from the oldest event left.
+        """
+        with self._lock:
+            self.partition_lag = {p: o.lag for p, o in offsets.items()}
+            for p, o in offsets.items():
+                if o.committed is None:
+                    continue
+                # Do not count the same gap again on the next refresh
+                start = max(o.committed, self._expired_up_to.get(p, 0))
+                if o.low > start:
+                    self.events_expired += o.low - start
+                    self._expired_up_to[p] = o.low
+                    print(
+                        f"[{self.sink}] DATA LOSS: partition {p} offsets {start}-{o.low - 1} were deleted "
+                        "by retention before they were read",
+                        file=sys.stderr, flush=True,
+                    )
 
     def record_watermark(self, partition: int, event_ts: datetime) -> None:
         with self._lock:
@@ -139,6 +173,7 @@ class PipelineMetrics:
             "row_conservation_ok": self.conservation_ok,
             "batches_committed": self.batches_committed,
             "retries_total": self.retries_total,
+            "events_expired": self.events_expired,
             "throughput_events_per_sec": self.throughput_eps,
             "e2e_latency_p50_ms": self.percentile(50),
             "e2e_latency_p95_ms": self.percentile(95),
@@ -182,6 +217,9 @@ class PipelineMetrics:
             "# HELP pipeline_commit_failures_total Failed attempts to write to the destination",
             "# TYPE pipeline_commit_failures_total counter",
             f"pipeline_commit_failures_total{{{sink}}} {self.commit_failures}",
+            "# HELP pipeline_events_expired_total Events deleted by retention before they were read",
+            "# TYPE pipeline_events_expired_total counter",
+            f"pipeline_events_expired_total{{{sink}}} {self.events_expired}",
             "# HELP pipeline_row_conservation_ok 1 when every event read is accounted for",
             "# TYPE pipeline_row_conservation_ok gauge",
             f"pipeline_row_conservation_ok{{{sink}}} {1 if s['row_conservation_ok'] else 0}",
@@ -206,10 +244,6 @@ class PipelineMetrics:
             ]
         return "\n".join(lines) + "\n"
 
-    def persist_snapshot(self, out_path: Path) -> None:
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(self.to_summary_dict(), indent=2), encoding="utf-8")
-
 
 def start_metrics_server(
     metrics: PipelineMetrics,
@@ -228,8 +262,8 @@ def start_metrics_server(
                 self.end_headers()
                 self.wfile.write(body)
             elif self.path == "/healthz":
-                body = b'{"status":"ok"}\n'
-                self.send_response(200)
+                body = b'{"status":"hung"}\n' if metrics.hung else b'{"status":"ok"}\n'
+                self.send_response(503 if metrics.hung else 200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -238,7 +272,7 @@ def start_metrics_server(
                 self.send_response(404)
                 self.end_headers()
 
-        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        def log_message(self, format: str, *args: Any) -> None:
             return None
 
     server = ThreadingHTTPServer((host, port), _Handler)

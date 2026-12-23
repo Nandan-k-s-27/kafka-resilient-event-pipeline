@@ -34,6 +34,19 @@ class BrokerMessage:
     timestamp_ms: int
 
 
+@dataclass(frozen=True)
+class PartitionOffsets:
+    """`low` is the oldest offset the topic still holds; `committed` is None for a new group."""
+
+    low: int
+    committed: int | None
+    high: int
+
+    @property
+    def lag(self) -> int:
+        return max(0, self.high - max(self.low, self.committed or 0))
+
+
 class BrokerClient(Protocol):
     def ensure_topic(self, topic: str, partitions: int = 3) -> None: ...
     def produce(
@@ -52,6 +65,7 @@ class BrokerClient(Protocol):
         timeout_s: float = 0.05,
     ) -> list[BrokerMessage]: ...
     def commit_offsets(self, topic: str, group_id: str, offsets: dict[int, int]) -> None: ...
+    def get_offsets(self, topic: str, group_id: str) -> dict[int, PartitionOffsets]: ...
     def get_lag(self, topic: str, group_id: str) -> dict[int, int]: ...
     def read_all_messages(self, topic: str) -> list[BrokerMessage]: ...
     def seek_offsets(self, topic: str, group_id: str, offsets: dict[int, int]) -> None: ...
@@ -112,6 +126,17 @@ def retry_transient(call: Callable[[], T], timeout_s: float = 45.0) -> T:
             if not is_transient_kafka_error(exc.args[0]) or time.monotonic() >= deadline:
                 raise
             time.sleep(0.25)
+
+
+def read_offsets(consumer: Any, partitions: list[Any]) -> dict[int, PartitionOffsets]:
+    committed = {tp.partition: tp.offset for tp in consumer.committed(partitions, timeout=5)}
+    out: dict[int, PartitionOffsets] = {}
+    for tp in partitions:
+        low, high = consumer.get_watermark_offsets(tp, timeout=5)
+        offset = committed[tp.partition]
+        # Negative means the group has never committed here
+        out[tp.partition] = PartitionOffsets(low, offset if offset >= 0 else None, high)
+    return out
 
 
 def stable_partition(key: str | None, num_partitions: int = 3) -> int:
@@ -482,23 +507,26 @@ class LocalPartitionedBroker:
             time.sleep(timeout_s)
         return []
 
-    def get_lag(
+    def get_offsets(
         self,
         topic: str,
         group_id: str,
         create_missing: bool = True,
-    ) -> dict[int, int]:
+    ) -> dict[int, PartitionOffsets]:
         with self._lock:
             if create_missing:
                 self.ensure_topic(topic, self.num_partitions)
-            lag: dict[int, int] = {}
-            for p in range(self.num_partitions):
-                hwm, _ = self._get_hwm_and_size(topic, p)
-                committed = self._read_committed_offset(
-                    group_id, topic, p, create_dir=create_missing
+            return {
+                p: PartitionOffsets(
+                    low=0,
+                    committed=self._read_committed_offset(group_id, topic, p, create_dir=create_missing),
+                    high=self._get_hwm_and_size(topic, p)[0],
                 )
-                lag[p] = max(0, hwm - committed)
-            return lag
+                for p in range(self.num_partitions)
+            }
+
+    def get_lag(self, topic: str, group_id: str, create_missing: bool = True) -> dict[int, int]:
+        return {p: o.lag for p, o in self.get_offsets(topic, group_id, create_missing).items()}
 
     def read_all_messages(
         self,
@@ -687,11 +715,11 @@ class KafkaKRaftBroker:
                 if is_transient_kafka_error(err):
                     continue
                 raise RuntimeError(f"Kafka consumer error on {topic}: {err}")
-            out.append(self._to_message(m))
+            out.append(self.to_message(m))
         return out
 
     @staticmethod
-    def _to_message(m) -> BrokerMessage:
+    def to_message(m) -> BrokerMessage:
         """Never raise on record content: tombstones and binary keys must reach the DLQ path."""
         key = m.key()
         return BrokerMessage(
@@ -724,24 +752,20 @@ class KafkaKRaftBroker:
         for tp in tps:
             consumer.seek(tp)
 
-    def get_lag(self, topic: str, group_id: str) -> dict[int, int]:
-        return retry_transient(lambda: self._get_lag_once(topic, group_id))
+    def get_offsets(self, topic: str, group_id: str) -> dict[int, PartitionOffsets]:
+        return retry_transient(lambda: self._get_offsets_once(topic, group_id))
 
-    def _get_lag_once(self, topic: str, group_id: str) -> dict[int, int]:
+    def _get_offsets_once(self, topic: str, group_id: str) -> dict[int, PartitionOffsets]:
         from confluent_kafka import TopicPartition
 
-        consumer = self._get_observer(group_id)
-        lag: dict[int, int] = {}
-        md = consumer.list_topics(topic, timeout=5)
+        observer = self._get_observer(group_id)
+        md = observer.list_topics(topic, timeout=5)
         if topic not in md.topics:
             return {}
-        for p in sorted(md.topics[topic].partitions):
-            tp = TopicPartition(topic, p)
-            low, high = consumer.get_watermark_offsets(tp, timeout=5)
-            committed = consumer.committed([tp], timeout=5)[0].offset
-            effective = max(low, committed) if committed >= 0 else low
-            lag[p] = max(0, high - effective)
-        return lag
+        return read_offsets(observer, [TopicPartition(topic, p) for p in sorted(md.topics[topic].partitions)])
+
+    def get_lag(self, topic: str, group_id: str) -> dict[int, int]:
+        return {p: o.lag for p, o in self.get_offsets(topic, group_id).items()}
 
     def read_all_messages(self, topic: str, timeout_s: float = 1.0) -> list[BrokerMessage]:
         """Read all retained messages across partitions using an ephemeral inspector group."""
@@ -783,7 +807,7 @@ class KafkaKRaftBroker:
                 for m in batch:
                     if m is None or m.error():
                         continue
-                    out.append(self._to_message(m))
+                    out.append(self.to_message(m))
                     if m.offset() + 1 >= highs[m.partition()]:
                         done.add(m.partition())
         finally:

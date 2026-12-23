@@ -1,4 +1,4 @@
-"""Idempotent MERGE storage sinks for PostgreSQL 16 and local SQLite WAL.
+"""Idempotent MERGE storage sinks for PostgreSQL and local SQLite WAL.
 
 Key invariants enforced in both backends:
   - Fixed-width UTC timestamps so out-of-order comparisons never break across timezones.
@@ -43,7 +43,6 @@ class SinkBackend(Protocol):
     name: str
 
     def merge_events(self, records: list[dict[str, Any]]) -> MergeBatchStats: ...
-    def insert_late_quarantine(self, records: list[dict[str, Any]]) -> int: ...
     def load_watermarks(self, group_id: str, topic: str) -> dict[int, datetime]: ...
     def commit_batch(
         self,
@@ -471,18 +470,6 @@ class SqliteMergeSink:
             conn.execute("ROLLBACK")
             raise
 
-    def insert_late_quarantine(self, records: list[dict[str, Any]]) -> int:
-        now_iso = normalize_utc_iso(datetime.now(UTC))
-        conn = self._get_conn()
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            new_ids, _ = self._apply_late_in_tx(conn, records, now_iso)
-            conn.execute("COMMIT")
-            return len(new_ids)
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
-
     def load_watermarks(self, group_id: str, topic: str) -> dict[int, datetime]:
         if self.read_only and not self.db_path.exists():
             return {}
@@ -583,7 +570,7 @@ class SqliteMergeSink:
 
 
 class PostgresMergeSink:
-    """Production PostgreSQL 16 sink using temp-staged batched MERGE INTO on event_id."""
+    """Production PostgreSQL sink using temp-staged batched MERGE INTO on event_id."""
 
     name = "postgres"
 
@@ -818,12 +805,6 @@ class PostgresMergeSink:
         with conn.transaction(), conn.cursor() as cur:
             stats = self._apply_merge_in_tx(cur, records, now_iso)
         return stats
-
-    def insert_late_quarantine(self, records: list[dict[str, Any]]) -> int:
-        conn = self._get_conn()
-        with conn.transaction(), conn.cursor() as cur:
-            new_ids, _ = self._apply_late_in_tx(cur, records)
-        return len(new_ids)
 
     def load_watermarks(self, group_id: str, topic: str) -> dict[int, datetime]:
         conn = self._get_conn()

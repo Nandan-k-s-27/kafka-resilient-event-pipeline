@@ -20,7 +20,15 @@ databricks = ["databricks-sdk>=0.180.0", "databricks-zerobus-ingest-sdk>=1.12.0"
 dev = [
     "pytest>=8.0.0",
     "pyyaml>=6.0",
+    "ruff>=0.14",
 ]
+
+[tool.ruff]
+line-length = 110
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "B", "UP", "SIM", "RUF100"]
+ignore = ["B008"]  # typer.Option in a default is how Typer works
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

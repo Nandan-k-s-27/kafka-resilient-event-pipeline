@@ -117,7 +117,7 @@ class SinkRunner:
 
     def _refresh_lag(self) -> bool:
         try:
-            self.metrics.partition_lag = self.source.lag()
+            self.metrics.record_offsets(self.source.offsets())
             return True
         except Exception as exc:
             self._log(f"lag check failed: {exc}")
@@ -128,6 +128,7 @@ class SinkRunner:
         self.metrics.mark_sink_write()
         next_refresh = 0.0
         while not stop.is_set():
+            self.metrics.beat()
             if time.monotonic() >= next_refresh:
                 self._refresh_lag()
                 next_refresh = time.monotonic() + self.lag_refresh_s

@@ -9,7 +9,8 @@ from pathlib import Path
 
 import yaml
 
-from pipeline.metrics import PipelineMetrics
+from pipeline.broker import PartitionOffsets
+from pipeline.metrics import HUNG_AFTER_S, PipelineMetrics
 
 OPS = Path(__file__).resolve().parents[1] / "ops"
 RULES = yaml.safe_load((OPS / "prometheus" / "alerts.yml").read_text(encoding="utf-8"))["groups"][0]["rules"]
@@ -47,3 +48,23 @@ def test_histogram_is_cumulative_and_counts_the_slowest_event() -> None:
     assert buckets == sorted(buckets)
     assert (buckets[0], buckets[-2], buckets[-1]) == (1, 2, 3)
     assert 'pipeline_events_total{sink="snowflake",outcome="skipped"} 1' in _exported()
+
+
+def test_events_deleted_by_retention_are_counted_once() -> None:
+    m = PipelineMetrics()
+    m.record_offsets({0: PartitionOffsets(low=50, committed=None, high=60)})
+    assert (m.events_expired, m.partition_lag) == (0, {0: 10})  # a new group has missed nothing
+    for _ in range(2):
+        m.record_offsets({0: PartitionOffsets(low=100, committed=40, high=130)})
+    assert (m.events_expired, m.partition_lag) == (60, {0: 30})
+    m.record_offsets({0: PartitionOffsets(low=110, committed=40, high=130)})
+    assert m.events_expired == 70
+
+
+def test_health_reports_a_hung_loop(monkeypatch) -> None:
+    m = PipelineMetrics()
+    assert not m.hung  # still starting
+    m.beat()
+    assert not m.hung
+    m.last_beat -= HUNG_AFTER_S + 1
+    assert m.hung

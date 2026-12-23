@@ -5,8 +5,15 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any, Protocol
 
-from pipeline.broker import BrokerMessage, KafkaKRaftBroker, LocalPartitionedBroker
-from pipeline.broker import is_transient_kafka_error, kafka_client_config
+from pipeline.broker import (
+    BrokerMessage,
+    KafkaKRaftBroker,
+    LocalPartitionedBroker,
+    PartitionOffsets,
+    is_transient_kafka_error,
+    kafka_client_config,
+    read_offsets,
+)
 
 # Given a partition, return the offset to start from, or None to use the group's own offset
 StartOffset = Callable[[int], int | None]
@@ -16,7 +23,7 @@ class Source(Protocol):
     def poll(self, max_messages: int, timeout_s: float) -> list[BrokerMessage]: ...
     def seek(self, partition: int, offset: int) -> None: ...
     def commit(self, partition: int, next_offset: int) -> None: ...
-    def lag(self) -> dict[int, int]: ...
+    def offsets(self) -> dict[int, PartitionOffsets]: ...
     def close(self) -> None: ...
 
 
@@ -61,7 +68,7 @@ class KafkaSource:
         for m in self._consumer.consume(num_messages=max_messages, timeout=timeout_s):
             err = m.error()
             if err is None:
-                out.append(KafkaKRaftBroker._to_message(m))
+                out.append(KafkaKRaftBroker.to_message(m))
             elif not is_transient_kafka_error(err):
                 raise RuntimeError(f"Kafka consumer error on {self.topic}: {err}")
         return out
@@ -78,14 +85,8 @@ class KafkaSource:
             offsets=[TopicPartition(self.topic, partition, next_offset)], asynchronous=False
         )
 
-    def lag(self) -> dict[int, int]:
-        out: dict[int, int] = {}
-        assigned = self._consumer.assignment()
-        committed = {tp.partition: tp.offset for tp in self._consumer.committed(assigned, timeout=5)}
-        for tp in assigned:
-            low, high = self._consumer.get_watermark_offsets(tp, timeout=5)
-            out[tp.partition] = max(0, high - max(low, committed[tp.partition]))
-        return out
+    def offsets(self) -> dict[int, PartitionOffsets]:
+        return read_offsets(self._consumer, self._consumer.assignment())
 
     def close(self) -> None:
         self._consumer.close()
@@ -115,8 +116,8 @@ class LocalSource:
     def commit(self, partition: int, next_offset: int) -> None:
         self._broker.commit_offsets(self._topic, self._group, {partition: next_offset})
 
-    def lag(self) -> dict[int, int]:
-        return self._broker.get_lag(self._topic, self._group)
+    def offsets(self) -> dict[int, PartitionOffsets]:
+        return self._broker.get_offsets(self._topic, self._group)
 
     def close(self) -> None:
         return None

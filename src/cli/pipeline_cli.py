@@ -1,5 +1,5 @@
 """Unified CLI entrypoint to run producer, consumer, offset seek, and status checks
-in either local WAL mode or live Docker Kafka KRaft + PostgreSQL 16 mode.
+in either local WAL mode or live Docker Kafka KRaft + PostgreSQL mode.
 """
 
 from __future__ import annotations
@@ -15,22 +15,22 @@ import typer
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from pipeline.broker import BrokerClient, KafkaKRaftBroker, LocalPartitionedBroker  # noqa: E402
-from pipeline.consumer import ResilientOrderConsumer  # noqa: E402
-from pipeline.metrics import PipelineMetrics, start_metrics_server  # noqa: E402
-from pipeline.producer import (  # noqa: E402
+from pipeline.broker import BrokerClient, KafkaKRaftBroker, LocalPartitionedBroker
+from pipeline.consumer import ResilientOrderConsumer
+from pipeline.metrics import PipelineMetrics, start_metrics_server
+from pipeline.producer import (
     avro_encoder,
     json_encoder,
     replay_events,
     replay_events_from_jsonl,
 )
-from pipeline.reconcile import expected_offsets, reconcile_query  # noqa: E402
-from pipeline.schema_registry import load_schema  # noqa: E402
-from pipeline.serde import EventDecoder  # noqa: E402
-from pipeline.sink import PostgresMergeSink, SinkBackend, SqliteMergeSink  # noqa: E402
-from pipeline.sinks.base import CloudSink  # noqa: E402
-from pipeline.sinks.runner import SinkRunner  # noqa: E402
-from pipeline.sinks.source import KafkaSource, LocalSource  # noqa: E402
+from pipeline.reconcile import expected_offsets, reconcile_query
+from pipeline.schema_registry import load_schema
+from pipeline.serde import EventDecoder
+from pipeline.sink import PostgresMergeSink, SinkBackend, SqliteMergeSink
+from pipeline.sinks.base import CloudSink
+from pipeline.sinks.runner import SinkRunner
+from pipeline.sinks.source import KafkaSource, LocalSource
 
 SCHEMAS = Path(__file__).resolve().parents[2] / "schemas"
 
@@ -111,7 +111,7 @@ def produce(
     topic: str = typer.Option("orders.events.v1"),
     mode: str = typer.Option("local", help="local or kafka"),
     broker_dir: Path = typer.Option(Path(".local_broker")),
-    bootstrap_servers: str = typer.Option("localhost:9092"),
+    bootstrap_servers: str = typer.Option("127.0.0.1:9092", envvar="PIPELINE_BOOTSTRAP_SERVERS"),
     input_file: Path | None = typer.Option(None, help="Optional JSONL event log to replay"),
     total_events: int = typer.Option(1000),
     rate_eps: float = typer.Option(0.0, help="Target events/sec (0 = unthrottled)"),
@@ -122,7 +122,7 @@ def produce(
     schema_version: int = typer.Option(1),
     seed: int = typer.Option(42),
     first_seq: int = typer.Option(1, help="First event number; separate runs need separate ranges"),
-    registry_url: str | None = typer.Option(None, help="Send Avro, using this Schema Registry"),
+    registry_url: str | None = typer.Option(None, envvar="PIPELINE_REGISTRY_URL", help="Send Avro, using this Schema Registry"),
 ) -> None:
     """Replay a real JSONL event log or synthetic fault-injected stream."""
     encode = json_encoder
@@ -160,12 +160,12 @@ def consume(
     late_topic: str = typer.Option("orders.events.late"),
     group_id: str = typer.Option("orders-mergesink-v1"),
     instance_id: str | None = typer.Option(None, help="Static member id: faster restart after a crash"),
-    registry_url: str | None = typer.Option(None, help="Schema Registry, needed to read Avro events"),
+    registry_url: str | None = typer.Option(None, envvar="PIPELINE_REGISTRY_URL", help="Schema Registry, needed to read Avro events"),
     mode: str = typer.Option("local", help="local or kafka"),
     broker_dir: Path = typer.Option(Path(".local_broker")),
-    bootstrap_servers: str = typer.Option("localhost:9092"),
+    bootstrap_servers: str = typer.Option("127.0.0.1:9092", envvar="PIPELINE_BOOTSTRAP_SERVERS"),
     db_path: Path = typer.Option(Path("data/events_sink.db")),
-    pg_dsn: str | None = typer.Option(None),
+    pg_dsn: str | None = typer.Option(None, envvar="PIPELINE_PG_DSN"),
     batch_size: int = typer.Option(500),
     watermark_minutes: int = typer.Option(10),
     max_future_skew_minutes: int = typer.Option(5),
@@ -211,10 +211,10 @@ def sink(
     topic: str = typer.Option("orders.events.v1"),
     group_id: str | None = typer.Option(None, help="Default: orders-sink-<target>"),
     instance_id: str | None = typer.Option(None, help="Static member id: faster restart after a crash"),
-    registry_url: str | None = typer.Option(None, help="Schema Registry, needed to read Avro events"),
+    registry_url: str | None = typer.Option(None, envvar="PIPELINE_REGISTRY_URL", help="Schema Registry, needed to read Avro events"),
     mode: str = typer.Option("local", help="local or kafka"),
     broker_dir: Path = typer.Option(Path(".local_broker")),
-    bootstrap_servers: str = typer.Option("localhost:9092"),
+    bootstrap_servers: str = typer.Option("127.0.0.1:9092", envvar="PIPELINE_BOOTSTRAP_SERVERS"),
     volume_path: str | None = typer.Option(
         None, help="databricks-files: /Volumes/<catalog>/<schema>/<volume>/..., or a local folder"
     ),
@@ -255,10 +255,10 @@ def reconcile(
     table: str = typer.Option("orders_events", help="Destination table to check"),
     dialect: str = typer.Option("sql", help="sql (Snowflake, Databricks) or kql (Fabric)"),
     topic: str = typer.Option("orders.events.v1"),
-    registry_url: str | None = typer.Option(None),
+    registry_url: str | None = typer.Option(None, envvar="PIPELINE_REGISTRY_URL"),
     mode: str = typer.Option("local", help="local or kafka"),
     broker_dir: Path = typer.Option(Path(".local_broker")),
-    bootstrap_servers: str = typer.Option("localhost:9092"),
+    bootstrap_servers: str = typer.Option("127.0.0.1:9092", envvar="PIPELINE_BOOTSTRAP_SERVERS"),
 ) -> None:
     """Read the topic and print a query that returns no rows if the destination matches it."""
     broker = _broker(mode, broker_dir, bootstrap_servers)
@@ -276,7 +276,7 @@ def seek(
     offset: int = typer.Option(0, help="Target offset to apply across all 3 partitions"),
     mode: str = typer.Option("local"),
     broker_dir: Path = typer.Option(Path(".local_broker")),
-    bootstrap_servers: str = typer.Option("localhost:9092"),
+    bootstrap_servers: str = typer.Option("127.0.0.1:9092", envvar="PIPELINE_BOOTSTRAP_SERVERS"),
 ) -> None:
     """Reset consumer group offsets across partitions for controlled replay."""
     broker = _broker(mode, broker_dir, bootstrap_servers)
@@ -295,11 +295,13 @@ def status(
     group_id: str = typer.Option("orders-mergesink-v1"),
     mode: str = typer.Option("local"),
     broker_dir: Path = typer.Option(Path(".local_broker")),
-    bootstrap_servers: str = typer.Option("localhost:9092"),
+    bootstrap_servers: str = typer.Option("127.0.0.1:9092", envvar="PIPELINE_BOOTSTRAP_SERVERS"),
     db_path: Path = typer.Option(Path("data/events_sink.db")),
-    pg_dsn: str | None = typer.Option(None),
+    pg_dsn: str | None = typer.Option(None, envvar="PIPELINE_PG_DSN"),
 ) -> None:
     """Inspect consumer lag, persisted watermarks, and sink row counts."""
+    if not pg_dsn and not db_path.exists():
+        raise typer.BadParameter(f"no database at {db_path}. Pass --pg-dsn or --db-path.")
     broker = (
         KafkaKRaftBroker(bootstrap_servers)
         if mode == "kafka"

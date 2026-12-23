@@ -48,7 +48,7 @@ def _run(broker: LocalPartitionedBroker, sink, batch_size: int = 60) -> SinkRunn
         lambda start: LocalSource(broker, TOPIC, "sink", start),
         sink, PipelineMetrics(sink=sink.name), batch_size=batch_size, linger_s=0, backoff_s=0,
     )
-    while sum(runner.source.lag().values()) > 0:
+    while sum(o.lag for o in runner.source.offsets().values()) > 0:
         runner.step()
     return runner
 

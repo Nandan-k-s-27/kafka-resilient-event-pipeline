@@ -18,7 +18,7 @@ from pydantic import ValidationError
 
 from pipeline.broker import BrokerClient, BrokerMessage
 from pipeline.metrics import PipelineMetrics
-from pipeline.models import DeadLetterEnvelope, OrderEvent, make_dlq_id  # noqa: E402
+from pipeline.models import DeadLetterEnvelope, OrderEvent, make_dlq_id
 from pipeline.serde import EventDecoder, UndecodableEvent
 from pipeline.sink import SinkBackend
 
@@ -331,8 +331,8 @@ class ResilientOrderConsumer:
                 self.topic, self.group_id, max_messages=self.batch_size, timeout_s=0.01
             )
             if not msgs:
-                lag = self.broker.get_lag(self.topic, self.group_id)
-                if sum(lag.values()) == 0:
+                self._refresh_lag()
+                if sum(self.metrics.partition_lag.values()) == 0:
                     break
                 continue
             batch_num += 1
@@ -345,8 +345,11 @@ class ResilientOrderConsumer:
             )
 
         self.metrics.finished_at_epoch = time.perf_counter()
-        self.metrics.partition_lag = self.broker.get_lag(self.topic, self.group_id)
+        self._refresh_lag()
         return self.metrics
+
+    def _refresh_lag(self) -> None:
+        self.metrics.record_offsets(self.broker.get_offsets(self.topic, self.group_id))
 
     def run_until_stopped(
         self,
@@ -361,9 +364,10 @@ class ResilientOrderConsumer:
         self.metrics.mark_sink_write()
         next_lag_refresh = 0.0
         while not stop_event.is_set():
+            self.metrics.beat()
             if time.monotonic() >= next_lag_refresh:
                 # Keeps the Prometheus lag and throughput gauges live, not just set at shutdown
-                self.metrics.partition_lag = self.broker.get_lag(self.topic, self.group_id)
+                self._refresh_lag()
                 self.metrics.finished_at_epoch = time.perf_counter()
                 next_lag_refresh = time.monotonic() + lag_refresh_s
             msgs = self.broker.poll_batch(
@@ -375,5 +379,5 @@ class ResilientOrderConsumer:
             self.drain_all()
         else:
             self.metrics.finished_at_epoch = time.perf_counter()
-            self.metrics.partition_lag = self.broker.get_lag(self.topic, self.group_id)
+            self._refresh_lag()
         return self.metrics

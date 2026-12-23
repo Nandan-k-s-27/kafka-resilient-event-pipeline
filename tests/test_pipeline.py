@@ -162,7 +162,7 @@ def test_local_broker_fair_polling_skew_and_thread_safety(tmp_path: Path) -> Non
 
     def writer(tid: int) -> None:
         for i in range(100):
-            broker2.produce("t", f"key_{tid}_{i}", f"{tid}:{i}".encode("utf-8"))
+            broker2.produce("t", f"key_{tid}_{i}", f"{tid}:{i}".encode())
 
     threads = [threading.Thread(target=writer, args=(t,)) for t in range(4)]
     for t in threads:

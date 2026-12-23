@@ -9,7 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from pipeline.schema_registry import (  # noqa: E402
+from pipeline.schema_registry import (
     check_avro_backward_compatibility,
     check_avro_backward_transitive,
     check_live_schema_registry,

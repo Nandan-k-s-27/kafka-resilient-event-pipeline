@@ -11,7 +11,7 @@ schema-check:
 	$(PYTHON) scripts/check_schema_compatibility.py --baseline schemas/order_event_v1.avsc --baseline schemas/order_event_v2_compatible.avsc --candidate schemas/order_event_v2_compatible.avsc --compatibility BACKWARD_TRANSITIVE
 
 schema-register:
-	$(PYTHON) scripts/register_schemas.py --registry-url http://localhost:8081 --subject orders.events.v1-value --schema schemas/order_event_v1.avsc
+	$(PYTHON) scripts/register_schemas.py --registry-url http://127.0.0.1:8081 --subject orders.events.v1-value --schema schemas/order_event_v1.avsc
 
 chaos:
 	$(PYTHON) scripts/run_chaos_suite.py

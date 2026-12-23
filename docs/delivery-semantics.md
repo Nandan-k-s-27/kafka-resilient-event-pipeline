@@ -46,8 +46,8 @@ destination for its last offset and continues from there. Resending blindly is h
   The unique view hides the repeats. Snowflake is protected: re-opening a channel cuts off the old one.
 - **Snowflake deletes idle channels after 30 days**, with their offsets. A sink that was off for longer
   falls back to its Kafka group offset.
-- **Retention is 7 days.** A sink that is down for longer loses what was deleted. It logs nothing special,
-  so rely on the `SinkDown` alert and on `reconcile`.
+- **Retention is 7 days.** A sink that is down for longer loses what was deleted. Kafka reports no error
+  for this, so the pipeline compares offsets itself, logs `DATA LOSS` and raises `EventsExpired`.
 
 ## Proof
 

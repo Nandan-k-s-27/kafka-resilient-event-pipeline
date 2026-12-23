@@ -9,7 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from pipeline.schema_registry import (  # noqa: E402
+from pipeline.schema_registry import (
     check_live_schema_registry,
     load_schema,
     register_schema_with_registry,
@@ -18,7 +18,7 @@ from pipeline.schema_registry import (  # noqa: E402
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Register schema with Confluent Schema Registry")
-    parser.add_argument("--registry-url", default="http://localhost:8081")
+    parser.add_argument("--registry-url", default="http://127.0.0.1:8081")
     parser.add_argument("--subject", default="orders.events.v1-value")
     parser.add_argument("--schema", type=Path, default=Path("schemas/order_event_v1.avsc"))
     parser.add_argument("--compatibility", default="BACKWARD", choices=["BACKWARD", "BACKWARD_TRANSITIVE"])

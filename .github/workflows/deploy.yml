@@ -31,7 +31,7 @@ jobs:
         working-directory: platforms/databricks
     steps:
       - uses: actions/checkout@v7
-      - uses: databricks/setup-cli@main
+      - uses: databricks/setup-cli@29d6ef6fff8633171b332ddf59dcf0989cb3c42f  # v1.33.0, pinned: this job holds deploy credentials
       - run: databricks bundle validate --target prod
       - run: databricks bundle deploy --target prod
 

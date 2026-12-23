@@ -1,0 +1,6 @@
+# Only what the image needs, so no local data or credentials can slip in
+*
+!requirements.lock
+!src
+!schemas
+**/__pycache__

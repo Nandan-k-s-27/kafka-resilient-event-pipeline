@@ -66,6 +66,14 @@ groups:
           summary: "{{ $labels.sink }} p99 latency is {{ $value | humanizeDuration }}, over the 2 s target"
           runbook: ops/runbook.md#high-end-to-end-p99-latency
 
+      - alert: EventsExpired
+        expr: pipeline_events_expired_total > 0
+        for: 0m
+        labels: { severity: page }
+        annotations:
+          summary: "{{ $labels.sink }} lost {{ $value }} events: retention deleted them before they were read"
+          runbook: ops/runbook.md#events-expired
+
       - alert: RowConservationBroken
         expr: pipeline_row_conservation_ok == 0
         for: 0m

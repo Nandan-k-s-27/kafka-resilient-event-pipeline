@@ -25,10 +25,10 @@ from rich.table import Table
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from pipeline.broker import BrokerClient, KafkaKRaftBroker, LocalPartitionedBroker  # noqa: E402
-from pipeline.models import DeadLetterEnvelope, OrderEvent  # noqa: E402
-from pipeline.serde import EventDecoder, UndecodableEvent  # noqa: E402
-from pipeline.sink import PostgresMergeSink, SinkBackend, SqliteMergeSink  # noqa: E402
+from pipeline.broker import BrokerClient, KafkaKRaftBroker, LocalPartitionedBroker
+from pipeline.models import DeadLetterEnvelope, OrderEvent
+from pipeline.serde import EventDecoder, UndecodableEvent
+from pipeline.sink import PostgresMergeSink, SinkBackend, SqliteMergeSink
 
 # Locals stay out of tracebacks: they hold the database password
 app = typer.Typer(
@@ -219,9 +219,9 @@ def replay_dlq_messages(
 def inspect(
     broker_dir: Path = typer.Option(Path(".local_broker"), help="Local broker directory"),
     db_path: Path = typer.Option(Path("data/events_sink.db"), help="SQLite sink DB path for audit status"),
-    pg_dsn: str | None = typer.Option(None, help="PostgreSQL DSN (overrides --db-path)"),
+    pg_dsn: str | None = typer.Option(None, envvar="PIPELINE_PG_DSN", help="PostgreSQL DSN (overrides --db-path)"),
     mode: str = typer.Option("local", help="Broker mode: local or kafka"),
-    bootstrap_servers: str = typer.Option("localhost:9092"),
+    bootstrap_servers: str = typer.Option("127.0.0.1:9092", envvar="PIPELINE_BOOTSTRAP_SERVERS"),
     dlq_topic: str = typer.Option("orders.events.dlq"),
     error_code: str | None = typer.Option(None, help="Optional filter by error_code"),
     limit: int = typer.Option(20),
@@ -274,9 +274,9 @@ def inspect(
 def replay(
     broker_dir: Path = typer.Option(Path(".local_broker")),
     db_path: Path = typer.Option(Path("data/events_sink.db")),
-    pg_dsn: str | None = typer.Option(None, help="PostgreSQL DSN (overrides --db-path)"),
+    pg_dsn: str | None = typer.Option(None, envvar="PIPELINE_PG_DSN", help="PostgreSQL DSN (overrides --db-path)"),
     mode: str = typer.Option("local", help="Broker mode: local or kafka"),
-    bootstrap_servers: str = typer.Option("localhost:9092"),
+    bootstrap_servers: str = typer.Option("127.0.0.1:9092", envvar="PIPELINE_BOOTSTRAP_SERVERS"),
     dlq_topic: str = typer.Option("orders.events.dlq"),
     target_topic: str = typer.Option("orders.events.v1"),
     patch_file: Path | None = typer.Option(None, help="JSON map of {dlq_id: repaired_event_dict}"),
@@ -285,7 +285,7 @@ def replay(
     limit: int | None = typer.Option(None, help="Max messages to process in this invocation"),
     force: bool = typer.Option(False, help="Re-replay even if already marked REPLAYED"),
     dry_run: bool = typer.Option(False),
-    registry_url: str | None = typer.Option(None, help="Schema Registry, needed to repair Avro events"),
+    registry_url: str | None = typer.Option(None, envvar="PIPELINE_REGISTRY_URL", help="Schema Registry, needed to repair Avro events"),
 ) -> None:
     """Repair and replay recoverable DLQ poison messages back into the primary topic."""
     patch_map = json.loads(patch_file.read_text(encoding="utf-8")) if patch_file else None

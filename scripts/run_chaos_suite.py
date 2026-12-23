@@ -28,12 +28,12 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from cli.dlq_replay import replay_dlq_messages  # noqa: E402
-from monitoring.freshness_check import evaluate_freshness  # noqa: E402
-from pipeline.broker import LocalPartitionedBroker  # noqa: E402
-from pipeline.consumer import ResilientOrderConsumer  # noqa: E402
-from pipeline.producer import build_valid_event, replay_events  # noqa: E402
-from pipeline.sink import SqliteMergeSink  # noqa: E402
+from cli.dlq_replay import replay_dlq_messages
+from monitoring.freshness_check import evaluate_freshness
+from pipeline.broker import LocalPartitionedBroker
+from pipeline.consumer import ResilientOrderConsumer
+from pipeline.producer import build_valid_event, replay_events
+from pipeline.sink import SqliteMergeSink
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 

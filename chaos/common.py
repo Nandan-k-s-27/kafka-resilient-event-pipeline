@@ -30,9 +30,9 @@ from pipeline.broker import KafkaKRaftBroker, kafka_client_config  # noqa: E402
 from pipeline.reconcile import Reconciliation, expected_offsets, reconcile_rows  # noqa: E402
 from pipeline.serde import EventDecoder  # noqa: E402
 
-BOOTSTRAP = os.environ.get("CHAOS_BOOTSTRAP", "localhost:9092,localhost:9093,localhost:9094")
-PG_DSN = os.environ.get("CHAOS_PG_DSN", "postgresql://pipeline:pipeline_password@localhost:5432/events_dw")
-REGISTRY_URL = os.environ.get("CHAOS_REGISTRY_URL", "http://localhost:8081")
+BOOTSTRAP = os.environ.get("CHAOS_BOOTSTRAP", "127.0.0.1:9092,127.0.0.1:9093,127.0.0.1:9094")
+PG_DSN = os.environ.get("CHAOS_PG_DSN", "postgresql://pipeline:pipeline_password@127.0.0.1:5432/events_dw")
+REGISTRY_URL = os.environ.get("CHAOS_REGISTRY_URL", "http://127.0.0.1:8081")
 RESULTS = ROOT / "chaos" / "results"
 CLI = ROOT / "src" / "cli" / "pipeline_cli.py"
 

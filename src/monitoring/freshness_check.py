@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -13,9 +14,9 @@ import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from pipeline.broker import KafkaKRaftBroker, LocalPartitionedBroker  # noqa: E402
-from pipeline.models import DeadLetterEnvelope, normalize_utc_dt  # noqa: E402
-from pipeline.sink import PostgresMergeSink, SqliteMergeSink  # noqa: E402
+from pipeline.broker import KafkaKRaftBroker, LocalPartitionedBroker
+from pipeline.models import DeadLetterEnvelope, normalize_utc_dt
+from pipeline.sink import PostgresMergeSink, SqliteMergeSink
 
 
 def _emit_webhook_alert(webhook_url: str, payload: dict[str, Any]) -> None:
@@ -37,7 +38,7 @@ def evaluate_freshness(
     max_staleness_seconds: float = 120.0,
     max_dlq_messages: int = 0,
     mode: str = "local",
-    bootstrap_servers: str = "localhost:9092",
+    bootstrap_servers: str = "127.0.0.1:9092",
     pg_dsn: str | None = None,
     webhook_url: str | None = None,
 ) -> dict[str, Any]:
@@ -156,9 +157,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Check Kafka consumer lag, DLQ depth, and sink freshness SLA")
     parser.add_argument("--mode", choices=["local", "kafka"], default="local")
     parser.add_argument("--broker-dir", type=Path, default=Path(".local_broker"))
-    parser.add_argument("--bootstrap-servers", default="localhost:9092")
+    parser.add_argument("--bootstrap-servers", default=os.environ.get("PIPELINE_BOOTSTRAP_SERVERS", "127.0.0.1:9092"))
     parser.add_argument("--db-path", type=Path, default=Path("data/events_sink.db"))
-    parser.add_argument("--pg-dsn", default=None)
+    parser.add_argument("--pg-dsn", default=os.environ.get("PIPELINE_PG_DSN"))
     parser.add_argument("--topic", default="orders.events.v1")
     parser.add_argument("--dlq-topic", default="orders.events.dlq")
     parser.add_argument("--group-id", default="orders-mergesink-v1")

@@ -1,4 +1,4 @@
--- PostgreSQL 16 schema for resilient Kafka event pipeline
+-- PostgreSQL schema for resilient Kafka event pipeline
 -- Kept structurally aligned with SqliteMergeSink in src/pipeline/sink.py
 
 CREATE TABLE IF NOT EXISTS processed_events (
@@ -68,7 +68,7 @@ CREATE TABLE IF NOT EXISTS dlq_replay_audit (
     replay_attempts     INTEGER      NOT NULL DEFAULT 1
 );
 
--- Production PostgreSQL 16 batched MERGE pattern executed by PostgresMergeSink.commit_batch:
+-- Production PostgreSQL batched MERGE pattern executed by PostgresMergeSink.commit_batch:
 --   1. Stage deduplicated batch rows in ON COMMIT DELETE ROWS temp table `tmp_processed_stage`
 --   2. Identify new vs strictly-newer vs duplicate PKs via PK index lookup (no full table scan!)
 --   3. Execute single set-based MERGE INTO processed_events AS tgt USING tmp_processed_stage AS src

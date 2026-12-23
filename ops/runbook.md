@@ -3,8 +3,8 @@
 Each alert links to one section here. Commands run from the repository root. Set these once:
 
 ```bash
-export BOOTSTRAP=localhost:9092,localhost:9093,localhost:9094
-export PG_DSN="postgresql://pipeline:pipeline_password@localhost:5432/events_dw"
+export PIPELINE_BOOTSTRAP_SERVERS=127.0.0.1:9092,127.0.0.1:9093,127.0.0.1:9094
+export PIPELINE_PG_DSN="postgresql://pipeline:pipeline_password@127.0.0.1:5432/events_dw"
 ```
 
 On Windows use `.venv/Scripts/python.exe` where this page says `python`.
@@ -17,16 +17,16 @@ really holds (Snowflake, Databricks files) or repeats a few events that are then
 
 1. See what is there and why:
    ```bash
-   python src/cli/dlq_replay.py inspect --mode kafka --bootstrap-servers $BOOTSTRAP --pg-dsn "$PG_DSN"
+   python src/cli/dlq_replay.py inspect --mode kafka
    ```
 2. Fix the producer first if the errors are new. Otherwise the queue fills again.
 3. Dry run. Nothing is written:
    ```bash
-   python src/cli/dlq_replay.py replay --mode kafka --bootstrap-servers $BOOTSTRAP --pg-dsn "$PG_DSN" --dry-run
+   python src/cli/dlq_replay.py replay --mode kafka --dry-run
    ```
    `repaired_and_replayed` is what would be sent. `unrecoverable` needs step 5.
 4. Run it again without `--dry-run`. Running it twice is safe: the second run skips what the first
-   one sent. Add `--registry-url http://localhost:8081` if the events are Avro.
+   one sent. Add `--registry-url http://127.0.0.1:8081` if the events are Avro.
 5. For unrecoverable events, write a file `patch.json` that maps the `dlq_id` from step 1 to the full
    corrected event, then add `--patch-file patch.json`. Keep the original `event_id`.
 6. Check: `inspect` shows `REPLAYED`, and the backlog on the dashboard returns to 0.
@@ -37,7 +37,7 @@ repaired version from the topic like any other event.
 ## Prove that nothing is missing
 
 ```bash
-python src/cli/pipeline_cli.py reconcile --mode kafka --bootstrap-servers $BOOTSTRAP --table orders_events
+python src/cli/pipeline_cli.py reconcile --mode kafka --table orders_events
 ```
 
 This reads the topic and prints a query. Run it in Snowflake or Databricks; for Fabric add
@@ -94,6 +94,15 @@ a backlog, treat it as [sink stalled](#sink-stalled).
 Look at the backlog panel. With a backlog, latency is waiting time: see
 [sink falling behind](#sink-falling-behind). Without one, the database itself is slow.
 
+### Events expired
+
+The sink was off, or behind, for longer than the topic keeps events (7 days), so this destination is
+missing data. The log names the partitions and offsets. The topic cannot give them back.
+
+1. Copy the missing rows from another destination, using `_kafka_partition` and `_kafka_offset`
+   (`partition_id` and `kafka_offset` in Postgres).
+2. Restart the sink to clear the alert. Raise the topic's `retention.ms` if this can happen again.
+
 ### Row conservation broken
 
 The consumer read events that it did not store, deduplicate, quarantine or dead-letter. This is a bug.
@@ -101,7 +110,7 @@ Do not delete the topic. Save the log, then [prove what is missing](#prove-that-
 To store it again, stop the consumer, move it back and start it:
 
 ```bash
-python src/cli/pipeline_cli.py seek --mode kafka --bootstrap-servers $BOOTSTRAP --offset 0
+python src/cli/pipeline_cli.py seek --mode kafka --offset 0
 ```
 
 ## Snowflake rejected rows
@@ -124,7 +133,7 @@ So emptying a table is not enough: the old group offset would make the sink skip
    For the Databricks volume, delete the topic's folder.
 4. Move the group back, then start the sink:
    ```bash
-   python src/cli/pipeline_cli.py seek --mode kafka --bootstrap-servers $BOOTSTRAP --group-id orders-sink-snowflake --offset 0
+   python src/cli/pipeline_cli.py seek --mode kafka --group-id orders-sink-snowflake --offset 0
    ```
 
 ## Lose or replace a broker
