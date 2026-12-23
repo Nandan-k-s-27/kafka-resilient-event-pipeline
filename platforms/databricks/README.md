@@ -8,6 +8,8 @@
 
 Use one path per table. Always query `orders_events_unique`.
 
+**[The pipeline](../../docs/cicd.md) does everything below for the volume path.** By hand:
+
 ```bash
 cd platforms/databricks && databricks bundle deploy --target dev --var catalog=<catalog>
 cd ../.. && pip install -e ".[databricks]"

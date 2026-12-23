@@ -1,0 +1,26 @@
+# A Snowflake DCM project, the counterpart of a Databricks bundle: sources/definitions says what should
+# exist, and `snow dcm deploy` creates, alters or drops objects until the account matches.
+# The account comes from the connection, so it is not written here.
+manifest_version: 2
+type: DCM_PROJECT
+default_target: STAGING
+
+targets:
+  # The pipeline replaces project_name and env_suffix, so that every run gets its own database
+  STAGING:
+    project_name: ORDERS_DEPLOY.STAGING.ORDERS_EVENTS
+    project_owner: ORDERS_DEPLOY_STAGING
+    templating_config: STAGING
+  PRODUCTION:
+    project_name: ORDERS_DEPLOY.PRODUCTION.ORDERS_EVENTS
+    project_owner: ORDERS_DEPLOY_PRODUCTION
+    templating_config: PRODUCTION
+
+templating:
+  configurations:
+    STAGING:
+      env_suffix: "_STAGING"
+      sink_user: "ORDERS_SINK_SVC_STAGING"
+    PRODUCTION:
+      env_suffix: ""
+      sink_user: "ORDERS_SINK_SVC_PRODUCTION"

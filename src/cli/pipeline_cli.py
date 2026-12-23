@@ -24,7 +24,7 @@ from pipeline.producer import (
     replay_events,
     replay_events_from_jsonl,
 )
-from pipeline.reconcile import expected_offsets, reconcile_query
+from pipeline.reconcile import expected_offsets, reconcile_query, unique_query
 from pipeline.schema_registry import load_schema
 from pipeline.serde import EventDecoder
 from pipeline.sink import PostgresMergeSink, SinkBackend, SqliteMergeSink
@@ -253,6 +253,7 @@ def sink(
 @app.command()
 def reconcile(
     table: str = typer.Option("orders_events", help="Destination table to check"),
+    unique_view: str | None = typer.Option(None, help="Check this one-row-per-event view instead"),
     dialect: str = typer.Option("sql", help="sql (Snowflake, Databricks) or kql (Fabric)"),
     topic: str = typer.Option("orders.events.v1"),
     registry_url: str | None = typer.Option(None, envvar="PIPELINE_REGISTRY_URL"),
@@ -266,7 +267,10 @@ def reconcile(
         expected = expected_offsets(broker.read_all_messages(topic), EventDecoder(registry_url))
     finally:
         broker.close()
-    print(reconcile_query(expected, table, dialect))
+    if unique_view:
+        print(unique_query(expected, unique_view, dialect))
+    else:
+        print(reconcile_query(expected, table, dialect))
 
 
 @app.command()

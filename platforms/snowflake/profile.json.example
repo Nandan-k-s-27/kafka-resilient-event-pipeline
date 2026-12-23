@@ -1,6 +1,6 @@
 {
   "account": "<orgname>-<account>",
-  "user": "ORDERS_SINK_SVC",
+  "user": "ORDERS_SINK_SVC_PRODUCTION",
   "url": "https://<orgname>-<account>.snowflakecomputing.com:443",
   "private_key_file": "rsa_key.p8",
   "role": "ORDERS_SINK"

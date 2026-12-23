@@ -1,0 +1,119 @@
+# Off until `python scripts/setup_cicd.py fabric` has run. See docs/cicd.md.
+#
+#   verify  deploys a throwaway workspace, sends real events through it, compares it with the topic, deletes it
+#   deploy  the same items to the production workspace, after a merge
+#   run     every hour: stores what is new in Kafka
+name: Microsoft Fabric
+
+on:
+  pull_request:
+    branches: [main]
+    paths: &paths
+      - platforms/fabric/**
+      - src/pipeline/**
+      - src/cli/pipeline_cli.py
+      - pyproject.toml
+      - .github/actions/**
+      - .github/workflows/fabric.yml
+  push:
+    branches: [main]
+    paths: *paths
+  schedule:
+    - cron: "27 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash  # adds pipefail, so a failed query cannot look like an empty one
+
+jobs:
+  verify:
+    # Pull requests from forks get no credentials, so there is nothing to run
+    if: >-
+      vars.DEPLOY_FABRIC == 'true' && github.event_name != 'schedule' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: staging
+    # fabric.py signs in as this GitHub job. No password or key is stored.
+    permissions: &sign-in
+      contents: read
+      id-token: write
+    env:
+      AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      FABRIC_CAPACITY_ID: ${{ vars.FABRIC_CAPACITY_ID }}
+      WORKSPACE: orders-ci-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/test-events
+        with:
+          extras: fabric
+      - name: Deploy a throwaway copy
+        run: python platforms/fabric/fabric.py deploy --workspace "$WORKSPACE"
+      - name: Send the topic to the Eventstream
+        run: python platforms/fabric/fabric.py sink --workspace "$WORKSPACE"
+      - name: Compare the table and the unique view with the topic
+        # This path is at least once: the raw table may repeat an offset, but may not miss one
+        run: |
+          python src/cli/pipeline_cli.py reconcile --mode kafka --dialect kql \
+            --table "(OrdersRaw | distinct _kafka_partition, _kafka_offset)" > "$RUNNER_TEMP/table.kql"
+          python src/cli/pipeline_cli.py reconcile --mode kafka --dialect kql \
+            --unique-view OrdersUnique > "$RUNNER_TEMP/view.kql"
+          for query in table view; do
+            python platforms/fabric/fabric.py check --workspace "$WORKSPACE" < "$RUNNER_TEMP/$query.kql"
+          done
+      - name: Delete the copy
+        if: always()
+        run: python platforms/fabric/fabric.py delete --workspace "$WORKSPACE"
+
+  deploy:
+    needs: verify
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: production
+    concurrency: fabric-production
+    permissions: *sign-in
+    env: &production
+      AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      FABRIC_CAPACITY_ID: ${{ vars.FABRIC_CAPACITY_ID }}
+      FABRIC_ADMIN_ID: ${{ vars.FABRIC_ADMIN_ID }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[fabric]"
+      - run: python platforms/fabric/fabric.py deploy --workspace orders-events
+
+  run:
+    needs: deploy
+    if: >-
+      !cancelled() && vars.DEPLOY_FABRIC == 'true' && vars.KAFKA_BOOTSTRAP_SERVERS != '' &&
+      (github.event_name == 'schedule' || needs.deploy.result == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    environment: production
+    concurrency: fabric-production
+    permissions: *sign-in
+    env: *production
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[fabric]"
+      - name: Store what is new in the topic
+        run: python platforms/fabric/fabric.py sink --workspace orders-events
+        env:
+          PIPELINE_BOOTSTRAP_SERVERS: ${{ vars.KAFKA_BOOTSTRAP_SERVERS }}
+          PIPELINE_REGISTRY_URL: ${{ vars.KAFKA_REGISTRY_URL }}
+          KAFKA_SECURITY_PROTOCOL: ${{ vars.KAFKA_SECURITY_PROTOCOL }}
+          KAFKA_SASL_MECHANISM: ${{ vars.KAFKA_SASL_MECHANISM }}
+          KAFKA_SASL_USERNAME: ${{ secrets.KAFKA_SASL_USERNAME }}
+          KAFKA_SASL_PASSWORD: ${{ secrets.KAFKA_SASL_PASSWORD }}

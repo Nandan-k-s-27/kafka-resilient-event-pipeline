@@ -1,11 +1,29 @@
 # Snowflake sink
 
+| File | What |
+|---|---|
+| `manifest.yml`, `sources/definitions` | The database, table, view and sink role, as a DCM project |
+| `setup.sql` | The deployment roles and users, created once by `scripts/setup_cicd.py snowflake` |
+| `sink.sh` | Stores what is in the topic, then exits |
+
+**[The pipeline](../../docs/cicd.md) does everything below.** By hand, after that setup:
+
 ```bash
-openssl genrsa 2048 | openssl pkcs8 -topk8 -nocrypt -inform PEM -out rsa_key.p8
-openssl rsa -in rsa_key.p8 -pubout | grep -v "PUBLIC KEY" | tr -d '\n'   # paste into objects.sql
+cd platforms/snowflake && export SNOWFLAKE_ROLE=ORDERS_DEPLOY_PRODUCTION   # SYSADMIN holds this role
+snow dcm create --target PRODUCTION --if-not-exists
+snow dcm plan --target PRODUCTION       # shows what would change
+snow dcm deploy --target PRODUCTION
 ```
 
-Run `objects.sql`, copy `profile.json.example` to `profile.json`, fill it in, then:
+For a sink that keeps running, make a key pair, give its public half to `ORDERS_SINK_SVC_PRODUCTION`,
+copy `profile.json.example` to `profile.json` and fill it in. `RSA_PUBLIC_KEY` holds the key the pipeline uses, so
+use `RSA_PUBLIC_KEY_2` to keep both:
+
+```bash
+openssl genrsa 2048 | openssl pkcs8 -topk8 -nocrypt -inform PEM -out rsa_key.p8
+openssl rsa -in rsa_key.p8 -pubout | grep -v "PUBLIC KEY" | tr -d '\n'
+snow sql -q "ALTER USER ORDERS_SINK_SVC_PRODUCTION SET RSA_PUBLIC_KEY_2 = '<public key>'"
+```
 
 ```bash
 pip install -e ".[snowflake]"
@@ -20,4 +38,5 @@ Snowflake deletes a channel, and the offset stored in it, after 30 days without 
 off for longer resumes from its Kafka group offset instead, and can repeat rows.
 `ORDERS_EVENTS_UNIQUE` hides those.
 
-**Teardown:** `DROP DATABASE EVENTS; DROP USER ORDERS_SINK_SVC; DROP ROLE ORDERS_SINK;`
+**Teardown:** `snow dcm purge --target PRODUCTION` deletes the database, its data and the sink role. Then drop
+what `setup.sql` created.

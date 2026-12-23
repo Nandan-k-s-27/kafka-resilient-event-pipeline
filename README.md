@@ -89,6 +89,7 @@ python src/cli/pipeline_cli.py sink databricks-files --mode kafka \
 | Run the core consumer as a container | `docker compose --profile app up -d --build` (the same [image](Dockerfile) runs every sink) |
 | Send Avro instead of JSON | `docker compose --profile registry up -d`, set `PIPELINE_REGISTRY_URL=http://127.0.0.1:8081` |
 | Connect a real cloud destination | [Snowflake](platforms/snowflake/README.md), [Databricks](platforms/databricks/README.md), [Fabric](platforms/fabric/README.md) |
+| Deploy to the clouds automatically | [`docs/cicd.md`](docs/cicd.md): one setup command per platform, then every merge deploys |
 | Check a destination for missing rows | `python src/cli/pipeline_cli.py reconcile --help` |
 | Replay the dead-letter queue, or handle an alert | [`ops/runbook.md`](ops/runbook.md) |
 | Run the drills | `make chaos-live` (about 12 minutes; they break and restore the local stack) |
@@ -106,14 +107,17 @@ For a broker outside your laptop, set `KAFKA_SECURITY_PROTOCOL`, `KAFKA_SASL_MEC
 | [`src/pipeline/sinks/`](src/pipeline/sinks) | Cloud sinks and the runner they share |
 | [`src/pipeline/reconcile.py`](src/pipeline/reconcile.py) | Compares a destination with the topic |
 | [`src/cli/`](src/cli) | `pipeline_cli.py` (produce, consume, sink, reconcile, seek, status) and `dlq_replay.py` |
-| [`platforms/`](platforms) | Snowflake SQL, Databricks bundle, Fabric KQL and Eventstream |
+| [`platforms/`](platforms) | Databricks bundle, Snowflake DCM project, Fabric items, with their deployment helpers |
 | [`ops/`](ops) | Prometheus rules with tests, Grafana dashboard, Alertmanager, runbook |
 | [`chaos/`](chaos) | Live drills, benchmark, evidence |
 | [`schemas/`](schemas) | Avro contracts, including a breaking one that CI must reject |
 
 **CI** on every pull request: lint, schema compatibility gate, tests, alert-rule tests, then drills 1, 4 and
-5 and the container image on a real cluster. **Nightly:** all drills. **On merge:** cloud deployment, off until you
-[configure it](.github/workflows/deploy.yml).
+5 and the container image on a real cluster. **Nightly:** all drills.
+
+**CD** for each cloud: every change is deployed to a throwaway copy, fed real events, compared with the topic and
+deleted; a merge then deploys production, and an hourly job keeps it loaded. Off until you
+[set it up](docs/cicd.md).
 
 ## Edge Cases Hardened
 

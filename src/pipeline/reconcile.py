@@ -106,3 +106,16 @@ FROM expected FULL OUTER JOIN stored ON stored.p = expected.p
 WHERE expected.p IS NULL OR stored.p IS NULL
    OR stored_rows <> n OR distinct_offsets <> n
    OR first_offset <> first_o OR last_offset <> last_o OR offset_sum <> checksum;"""
+
+
+def unique_query(expected: dict[Offset, str], view: str, dialect: str = "sql") -> str:
+    """The same for a unique view: returns a row unless it holds every event exactly once."""
+    n = len(set(expected.values()))
+    if dialect == "kql":
+        return f"{view} | summarize n = count(), events = count_distinct(event_id) | where n != {n} or events != {n}"
+    if dialect != "sql":
+        raise ValueError(f"Unknown dialect: {dialect}")
+    return (
+        f"SELECT COUNT(*) AS n, COUNT(DISTINCT event_id) AS events FROM {view} "
+        f"HAVING COUNT(*) <> {n} OR COUNT(DISTINCT event_id) <> {n};"
+    )

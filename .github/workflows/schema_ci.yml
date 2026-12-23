@@ -36,6 +36,9 @@ jobs:
       - name: Lint
         run: ruff check src chaos scripts tests platforms
 
+      - name: Check the workflows
+        run: docker run --rm -v "$PWD:/repo:ro" -w /repo rhysd/actionlint:1.7.12 -color
+
       - name: Parse every Avro schema with fastavro
         run: |
           python -c "

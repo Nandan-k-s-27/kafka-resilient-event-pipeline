@@ -8,6 +8,7 @@ transaction log together make each file or offset range count once, even if the 
 from __future__ import annotations
 
 import argparse
+import os
 
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
@@ -124,6 +125,8 @@ def main() -> None:
     if args.kafka_bootstrap:
         events, source = from_kafka(spark, args.kafka_bootstrap, args.topic), "kafka"
     else:
+        # Auto Loader fails on a missing folder, and right after a deployment no sink has run yet
+        os.makedirs(f"{args.volume}/{args.topic}", exist_ok=True)
         events, source = from_volume(spark, args.volume, args.topic), "volume"
     query = (
         with_types(events)

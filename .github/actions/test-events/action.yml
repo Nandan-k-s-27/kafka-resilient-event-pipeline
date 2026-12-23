@@ -1,0 +1,26 @@
+name: Kafka with test events
+description: Installs the pipeline, starts the three-broker cluster and fills the topic, faults included
+
+inputs:
+  extras:
+    description: Extra dependencies of the platform, as named in pyproject.toml
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+    - shell: bash
+      run: pip install -e ".[${{ inputs.extras }}]"
+    - shell: bash
+      run: |
+        docker compose up -d --wait kafka-1 kafka-2 kafka-3
+        docker compose run --rm kafka-init
+        echo "PIPELINE_BOOTSTRAP_SERVERS=127.0.0.1:9092,127.0.0.1:9093,127.0.0.1:9094" >> "$GITHUB_ENV"
+    # Duplicates prove the unique view, malformed events prove that the sink skips them
+    - shell: bash
+      run: |
+        python src/cli/pipeline_cli.py produce --mode kafka --total-events 2000 \
+          --duplicate-rate 0.05 --malformed-rate 0.02 --late-rate 0.02 --exact-faults

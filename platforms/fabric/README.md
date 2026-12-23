@@ -1,11 +1,21 @@
 # Microsoft Fabric sink
 
-1. Create an Eventhouse and run `tables.kql` in its database.
-2. Create the Eventstream: a **custom endpoint** source routed to the `OrdersRaw` table. Build it in the
-   portal, or fill in the `<...>` values in `OrdersEventstream.Eventstream/eventstream.json` and import it.
-   Microsoft's docs do not show the custom endpoint source properties, so check that file against an
-   export of a stream you made in the portal before you rely on it.
-3. Open the source's **Kafka** tab, choose **SAS Key Authentication**, and copy the three values:
+| Folder | What |
+|---|---|
+| `OrdersEventhouse.Eventhouse` | The Eventhouse, its `Orders` database, the `OrdersRaw` table and the `OrdersUnique` view |
+| `OrdersEventstream.Eventstream` | A custom endpoint that speaks Kafka, routed to `OrdersRaw` |
+
+**[The pipeline](../../docs/cicd.md) does everything below.** By hand, after `az login`:
+
+```bash
+pip install -e ".[fabric]"
+export FABRIC_CAPACITY_ID=<id>     # only to create the workspace
+python platforms/fabric/fabric.py deploy --workspace orders-events
+python platforms/fabric/fabric.py sink --workspace orders-events     # stores what is in the topic, then exits
+```
+
+For a sink that keeps running, open the source's **Kafka** tab in the portal, choose **SAS Key
+Authentication**, and copy the three values:
 
 ```bash
 export FABRIC_BOOTSTRAP_SERVERS='<bootstrap server>' FABRIC_ENTITY='<topic name>'
