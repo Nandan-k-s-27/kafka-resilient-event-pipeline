@@ -1,26 +1,26 @@
 {
   "drill": "benchmark",
   "passed": true,
-  "started_at": "2026-12-23T04:21:42+00:00",
-  "duration_s": 62.0,
+  "started_at": "2026-12-24T04:13:16+00:00",
+  "duration_s": 45.3,
   "sinks": {
     "postgres": {
       "steady": {
         "offered_rate": 500,
         "events": 7500,
         "all_stored": true,
-        "events_per_second": 499.0,
-        "p50_ms": 170.482,
-        "p95_ms": 519.906,
-        "p99_ms": 891.659
+        "events_per_second": 499.5,
+        "p50_ms": 45.629,
+        "p95_ms": 102.863,
+        "p99_ms": 167.455
       },
       "burst": {
         "events": 15000,
         "all_stored": true,
-        "events_per_second": 6399.3,
-        "p50_ms": 1516.415,
-        "p95_ms": 2339.28,
-        "p99_ms": 2393.916
+        "events_per_second": 15180.1,
+        "p50_ms": 654.896,
+        "p95_ms": 991.461,
+        "p99_ms": 1015.966
       },
       "mean_message_bytes": 305,
       "rows": {
@@ -35,18 +35,18 @@
         "offered_rate": 500,
         "events": 7500,
         "all_stored": true,
-        "events_per_second": 503.2,
-        "p50_ms": 195.711,
-        "p95_ms": 460.877,
-        "p99_ms": 843.813
+        "events_per_second": 503.5,
+        "p50_ms": 126.263,
+        "p95_ms": 241.548,
+        "p99_ms": 303.409
       },
       "burst": {
         "events": 15000,
         "all_stored": true,
-        "events_per_second": 3871.0,
-        "p50_ms": 2478.18,
-        "p95_ms": 2815.518,
-        "p99_ms": 2858.742
+        "events_per_second": 6095.5,
+        "p50_ms": 1941.462,
+        "p95_ms": 2004.702,
+        "p99_ms": 2041.679
       },
       "mean_message_bytes": 305,
       "rows": {
@@ -62,9 +62,9 @@
     }
   },
   "environment": {
-    "hardware": "11th Gen Intel(R) Core(TM) i5-1135G7 @ 2.40GHz, 8 threads",
-    "os": "Windows-11",
-    "kafka": "kafka-local:4.4.0",
+    "hardware": "AMD EPYC 9V74 80-Core Processor, 4 threads",
+    "os": "Linux-7.0.0-1024-azure-x86_64-with-glibc2.43",
+    "kafka": "apache/kafka:4.4.0",
     "brokers": 3,
     "partitions": 3,
     "replication_factor": 3

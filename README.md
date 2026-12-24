@@ -245,16 +245,16 @@ add your own to [`alertmanager.yml`](ops/alertmanager/alertmanager.yml) before r
 <!-- drills:start -->
 | # | Drill | Result | Measured outcome | Recovery |
 |---|---|---|---|---|
-| 1 | Kill every sink at random moments | pass | 40 kills across 4 sinks: nothing lost. No repeats in Postgres, Snowflake or Databricks logic; 294 repeated offsets in the at-least-once Fabric path | 5.14 s |
-| 2 | Kill one of three brokers | pass | 10,500 of 10,500 acknowledged events kept; producer paused 6.77 s | 6.77 s |
-| 3 | Destination stops answering | pass | 60 s outage: Postgres fell 11,894 behind, the other sink at most 109; nothing lost | 5.56 s |
-| 4 | Events that do not decode | pass | 15 of 15 in the DLQ, 0 crashes, later events stored | 1.56 s |
-| 5 | Repair and replay the DLQ, twice | pass | 30 repaired events stored once; second replay sent 0 | 1.95 s |
-| 6 | Schema Registry stops | pass | Running consumers kept working from cached schemas; a new one refused to start | 8.69 s |
+| 1 | Kill every sink at random moments | pass | 40 kills across 4 sinks: nothing lost. No repeats in Postgres, Snowflake or Databricks logic; 43 repeated offsets in the at-least-once Fabric path | 1.45 s |
+| 2 | Kill one of three brokers | pass | 10,500 of 10,500 acknowledged events kept; producer paused 8.09 s | 8.09 s |
+| 3 | Destination stops answering | pass | 300 s outage: Postgres fell 59,819 behind, the other sink at most 129; nothing lost | 5.95 s |
+| 4 | Events that do not decode | pass | 15 of 15 in the DLQ, 0 crashes, later events stored | 0.62 s |
+| 5 | Repair and replay the DLQ, twice | pass | 30 repaired events stored once; second replay sent 0 | 1.58 s |
+| 6 | Schema Registry stops | pass | Running consumers kept working from cached schemas; a new one refused to start | 4.39 s |
 <!-- drills:end -->
 
-These results are from 23 December 2026. The code has been fixed in several places since, and the drills have to
-run again before the first deployment: see the [audit report](docs/audit-report.md#verdict).
+These results are from 24 December 2026, on the fixed code, in [this run](https://github.com/Nandan-k-s-27/kafka-resilient-event-pipeline/actions/runs/51505975857)
+on one of GitHub's computers.
 
 Each drill compares the destination with the topic, offset by offset. The table is generated from
 [`chaos/results/`](chaos/results). Two faults these drills exposed are written up in a
@@ -266,14 +266,14 @@ topics and databases of their own.
 ## Benchmarks
 
 <!-- benchmark:start -->
-Measured 2026-12-23 on 11th Gen Intel(R) Core(TM) i5-1135G7 @ 2.40GHz, 8 threads. Kafka 4.4.0, 3 brokers, 3 partitions, replication factor 3, one consumer process. Everything, brokers included, shared this one machine.
+Measured 2026-12-24 on AMD EPYC 9V74 80-Core Processor, 4 threads. Kafka 4.4.0, 3 brokers, 3 partitions, replication factor 3, one consumer process. Everything, brokers included, shared this one machine.
 
 | Destination | Load | Events | Events/s | p50 | p95 | p99 | Message size |
 |---|---|---|---|---|---|---|---|
-| Postgres | steady, 500/s offered | 7,500 | 499 | 170 ms | 520 ms | 892 ms | 305 bytes |
-| Postgres | burst from a backlog | 15,000 | 6,399 | 1,516 ms | 2,339 ms | 2,394 ms | 305 bytes |
-| Databricks volume sink (local folder) | steady, 500/s offered | 7,500 | 503 | 196 ms | 461 ms | 844 ms | 305 bytes |
-| Databricks volume sink (local folder) | burst from a backlog | 15,000 | 3,871 | 2,478 ms | 2,816 ms | 2,859 ms | 305 bytes |
+| Postgres | steady, 500/s offered | 7,500 | 500 | 46 ms | 103 ms | 167 ms | 305 bytes |
+| Postgres | burst from a backlog | 15,000 | 15,180 | 655 ms | 991 ms | 1,016 ms | 305 bytes |
+| Databricks volume sink (local folder) | steady, 500/s offered | 7,500 | 504 | 126 ms | 242 ms | 303 ms | 305 bytes |
+| Databricks volume sink (local folder) | burst from a backlog | 15,000 | 6,096 | 1,941 ms | 2,005 ms | 2,042 ms | 305 bytes |
 <!-- benchmark:end -->
 
 How to read these, and the older **local fallback figures that involved no broker**:
@@ -379,7 +379,7 @@ Each of these has a test or a drill.
   their own offset skip its events. Use a new name.
 - Kafka keeps events for 7 days. A destination that is down for longer has a gap.
 - The built-in schema checker does not compare Avro logical types. The Schema Registry does.
-- The benchmark ran on one laptop that also ran the brokers. It says little about a real cluster.
+- The benchmark ran on one small computer that also ran the brokers. It says little about a real cluster.
 
 ## Troubleshooting
 

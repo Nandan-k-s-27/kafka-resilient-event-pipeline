@@ -9,7 +9,7 @@ quality, tests, security, performance, edge cases), fixes, and a separate review
 - **Two P1 issues** were found and fixed. One poison event above about 700 KB stopped a partition for good,
   and `sink --drain`, which every hourly production run uses, never ended while events kept arriving.
 - All P2 issues are fixed except one, which is documented as a limit.
-- **The live drills have not run on the fixed code yet**: see the [verdict](#verdict).
+- All six live drills and the benchmark pass on the fixed code, on a real three-broker cluster.
 - The cloud sinks and workflows have never run against real Snowflake, Databricks or Fabric.
 
 | Severity | Meaning | Confirmed | Fixed | Open |
@@ -46,7 +46,7 @@ Each has a regression test that failed before the fix, unless the last column sa
 | No network timeout for Postgres | Minutes of silence before an error | 10-second limits, which the connection string can override | `test_a_network_that_goes_silent…` |
 | Expired events missed on the first poll | A silent gap | Checked before the first commit | `test_expired_events_are_reported…` |
 | Rejected Snowflake row missed after a lost confirmation | A silent gap | The error count from before the write is kept | `test_a_rejected_row_stops_the_sink…` |
-| Tests did not notice when most command-line behaviour was broken on purpose | Regressions could ship | 104 new tests | See [Tests](#tests) |
+| Tests did not notice when most command-line behaviour was broken on purpose | Regressions could ship | 105 new tests | See [Tests](#tests) |
 
 The P3 fixes cover replay limits and patch files, `inspect`, `seek`, JSONL input, tie-breaking between equal
 versions, freshness checks, retries that were not logged, metrics server time-outs and smaller documentation errors.
@@ -82,17 +82,23 @@ The setup and the workflows now also pass a user name and password for the Schem
 
 | | Before | After |
 |---|---|---|
-| Automated tests, with Postgres | 92 passed | 196 passed |
+| Automated tests, with Postgres | 92 passed | 197 passed |
 | `ruff` | Clean | Clean |
 | `mypy` on the pipeline (not part of CI) | 14 typing errors | 11, none new |
 | Known vulnerabilities in locked packages | 0 | 0, packages unchanged |
 | Compose, Prometheus and Alertmanager checks | Pass | Pass |
 | Breaking schema refused | Yes | Yes |
 
-**Live drills and benchmark: not run yet on the fixed code.** The computer did not have the 1.5 GB of free memory
-that three brokers need. The results in the README are from 23 December, before these fixes. Rebalances, lost
-commits and oversized events were tested with the real Kafka client on its built-in mock cluster. The container
-image was built again from the fixed code and starts; it has not consumed from a live cluster since.
+**Live drills and benchmark: all pass**, on 24 December 2026, in [this run](https://github.com/Nandan-k-s-27/kafka-resilient-event-pipeline/actions/runs/51505975857)
+on one of GitHub's computers. Every event was stored, compared offset by offset.
+
+The first run on the fixed code failed, and found a bug that one of the fixes had introduced. When one process
+drained a cloud sink twice, the second drain stopped where the first had ended, and 14,500 benchmark events were
+not stored. The command line drains once per process and was not affected. It is fixed, with a test
+(`test_every_drain_goes_to_the_new_end_of_the_topic`), and the run was repeated from the start.
+
+The container image was built from the fixed code. In the pull request it consumed from the live cluster, stored
+every event and stopped cleanly.
 
 **Review of the fixes.** A reviewer who did not write the fixes approved most of them, rejected the DLQ
 replay changes and found six defects, none above P3. All six were fixed and approved in a second review, which
@@ -105,15 +111,14 @@ assigned, events that expired before that moment are not reported.
 
 1. **The real cloud services.** The stand-ins copy the documented behaviour of the vendors' SDKs. Only a real run
    shows whether that is right. Start with the staging copies described in [`cicd.md`](cicd.md).
-2. **The deployment fixes** have had no independent review and no run on GitHub.
+2. **The deployment fixes** have had no independent review. Their workflows are switched off, so on GitHub they
+   were only checked for errors, never run.
 3. **Not tested:** a real network partition between brokers, retention on a live broker, Fabric's query output, and
-   load beyond what one laptop can produce.
+   load beyond what one computer can produce.
 
 No audit proves that software has no bugs. This one shows what was checked, and how.
 
 ## Verdict
 
-**NOT APPROVED yet:** the live drills must pass on the fixed code first. Run `make chaos-live` on a computer with
-1.5 GB of free memory, or start the "Nightly chaos suite" workflow on this branch, which runs all six drills and
-the benchmark on GitHub's computers. After that, the core pipeline (Kafka to Postgres) is ready to deploy, and
-the cloud sinks are ready for staging. They are ready for production once a staging run has passed.
+**APPROVED WITH RISKS.** The core pipeline (Kafka to Postgres) is ready to deploy. The cloud sinks are ready for
+staging, and for production once a staging run against the real service has passed. The risks are listed above.

@@ -6,14 +6,14 @@ Raw evidence: [`chaos/results/benchmark.json`](../chaos/results/benchmark.json).
 ## Live cluster
 
 <!-- benchmark:start -->
-Measured 2026-12-23 on 11th Gen Intel(R) Core(TM) i5-1135G7 @ 2.40GHz, 8 threads. Kafka 4.4.0, 3 brokers, 3 partitions, replication factor 3, one consumer process. Everything, brokers included, shared this one machine.
+Measured 2026-12-24 on AMD EPYC 9V74 80-Core Processor, 4 threads. Kafka 4.4.0, 3 brokers, 3 partitions, replication factor 3, one consumer process. Everything, brokers included, shared this one machine.
 
 | Destination | Load | Events | Events/s | p50 | p95 | p99 | Message size |
 |---|---|---|---|---|---|---|---|
-| Postgres | steady, 500/s offered | 7,500 | 499 | 170 ms | 520 ms | 892 ms | 305 bytes |
-| Postgres | burst from a backlog | 15,000 | 6,399 | 1,516 ms | 2,339 ms | 2,394 ms | 305 bytes |
-| Databricks volume sink (local folder) | steady, 500/s offered | 7,500 | 503 | 196 ms | 461 ms | 844 ms | 305 bytes |
-| Databricks volume sink (local folder) | burst from a backlog | 15,000 | 3,871 | 2,478 ms | 2,816 ms | 2,859 ms | 305 bytes |
+| Postgres | steady, 500/s offered | 7,500 | 500 | 46 ms | 103 ms | 167 ms | 305 bytes |
+| Postgres | burst from a backlog | 15,000 | 15,180 | 655 ms | 991 ms | 1,016 ms | 305 bytes |
+| Databricks volume sink (local folder) | steady, 500/s offered | 7,500 | 504 | 126 ms | 242 ms | 303 ms | 305 bytes |
+| Databricks volume sink (local folder) | burst from a backlog | 15,000 | 6,096 | 1,941 ms | 2,005 ms | 2,042 ms | 305 bytes |
 <!-- benchmark:end -->
 
 - **Steady** latency is what a user would see. **Burst** latency is mostly time spent waiting in the
