@@ -12,7 +12,7 @@ from typing import Any
 
 import requests
 
-from pipeline.schema_registry import CONFLUENT_MAGIC_BYTE, decode_confluent_wire_bytes
+from pipeline.schema_registry import CONFLUENT_MAGIC_BYTE, decode_confluent_wire_bytes, registry_connection
 
 
 class SchemaRegistryUnavailable(RuntimeError):
@@ -35,7 +35,10 @@ class EventDecoder:
     """Turns record bytes into a dict. Writer schemas are cached for the process lifetime."""
 
     def __init__(self, registry_url: str | None = None, timeout_s: float = 5.0) -> None:
-        self.registry_url = registry_url.rstrip("/") if registry_url else None
+        self.registry_url: str | None = None
+        self._sign_in: dict[str, Any] = {}
+        if registry_url:
+            self.registry_url, self._sign_in = registry_connection(registry_url)
         self.timeout_s = timeout_s
         self._schemas: dict[int, Any] = {}
 
@@ -46,7 +49,7 @@ class EventDecoder:
 
     def _get(self, path: str) -> requests.Response:
         try:
-            resp = requests.get(f"{self.registry_url}{path}", timeout=self.timeout_s)
+            resp = requests.get(f"{self.registry_url}{path}", timeout=self.timeout_s, **self._sign_in)
         except requests.RequestException as exc:
             raise SchemaRegistryUnavailable(f"Schema Registry unreachable: {exc}") from exc
         if resp.status_code != 404 and not resp.ok:
@@ -67,9 +70,23 @@ class EventDecoder:
         if resp.status_code == 404:
             raise UndecodableEvent("DESERIALIZATION_ERROR", f"Unknown schema id {schema_id}")
 
+        try:
+            entry = resp.json()
+            text = entry["schema"]
+        except (ValueError, KeyError, TypeError) as exc:
+            raise SchemaRegistryUnavailable(f"Schema Registry sent no schema for id {schema_id}") from exc
+
         import fastavro
 
-        self._schemas[schema_id] = fastavro.parse_schema(json.loads(resp.json()["schema"]))
+        try:
+            # The registry leaves schemaType out for Avro
+            if entry.get("schemaType", "AVRO") != "AVRO":
+                raise ValueError(f"it is {entry['schemaType']}")
+            self._schemas[schema_id] = fastavro.parse_schema(json.loads(text))
+        except Exception as exc:  # fastavro raises several types on a schema it cannot use
+            raise UndecodableEvent(
+                "DESERIALIZATION_ERROR", f"Schema id {schema_id} is not a usable Avro schema: {exc}"
+            ) from exc
         return self._schemas[schema_id]
 
     def decode(self, value: bytes) -> dict[str, Any]:

@@ -1,0 +1,171 @@
+# Off until `python scripts/setup_cicd.py snowflake` has run. See docs/cicd.md.
+#
+#   verify  deploys a throwaway database, sends real events through it, compares it with the topic, deletes it
+#   deploy  the same DCM project to production, after a merge
+#   run     every hour: stores what is new in Kafka
+name: Snowflake
+
+on:
+  pull_request:
+    branches: [main]
+    paths: &paths
+      - platforms/snowflake/**
+      - src/pipeline/**
+      - src/cli/pipeline_cli.py
+      - pyproject.toml
+      - requirements.lock
+      - .github/actions/**
+      - .github/workflows/snowflake.yml
+  push:
+    branches: [main]
+    paths: *paths
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash  # adds pipefail, so a failed query cannot look like an empty one
+
+env:
+  SNOWFLAKE_WAREHOUSE: ORDERS_DEPLOY_WH
+  # The CLI signs in as this GitHub job. No password or key is stored.
+  SNOWFLAKE_AUTHENTICATOR: WORKLOAD_IDENTITY
+  SNOWFLAKE_WORKLOAD_IDENTITY_PROVIDER: OIDC
+
+jobs:
+  verify:
+    # Pull requests from forks get no credentials, so there is nothing to run
+    if: >-
+      vars.DEPLOY_SNOWFLAKE == 'true' && github.event_name != 'schedule' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: staging
+    permissions: &sign-in
+      contents: read
+      id-token: write
+    env:
+      SNOWFLAKE_ACCOUNT: ${{ vars.SNOWFLAKE_ACCOUNT }}
+      SNOWFLAKE_USER: ORDERS_DEPLOYER_STAGING
+      SNOWFLAKE_ROLE: ORDERS_DEPLOY_STAGING
+      SUFFIX: _CI_${{ github.run_id }}_${{ github.run_attempt }}
+      PROJECT: ORDERS_DEPLOY.STAGING.ORDERS_EVENTS_CI_${{ github.run_id }}_${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/test-events
+        with:
+          lock: requirements.lock
+      - uses: ./.github/actions/snowflake-cli
+      - name: Deploy a throwaway copy
+        working-directory: platforms/snowflake
+        run: |
+          snow dcm create "$PROJECT" --target STAGING -x
+          snow dcm deploy "$PROJECT" --target STAGING --variable "env_suffix='$SUFFIX'" -x
+      - name: Store the topic in Snowflake
+        run: bash platforms/snowflake/sink.sh
+        env:
+          SNOWFLAKE_DATABASE: EVENTS${{ env.SUFFIX }}
+          SINK_USER: ORDERS_SINK_SVC_STAGING
+          SINK_ROLE: ORDERS_SINK${{ env.SUFFIX }}
+          SINK_PRIVATE_KEY: ${{ secrets.SNOWFLAKE_SINK_PRIVATE_KEY }}
+      - name: Compare the table and the unique view with the topic
+        run: |
+          table="EVENTS$SUFFIX.ORDERS.ORDERS_EVENTS"
+          python src/cli/pipeline_cli.py reconcile --mode kafka --table "$table" > "$RUNNER_TEMP/table.sql"
+          python src/cli/pipeline_cli.py reconcile --mode kafka --unique-view "${table}_UNIQUE" > "$RUNNER_TEMP/view.sql"
+          for query in table view; do
+            snow sql -f "$RUNNER_TEMP/$query.sql" --format json -x | tee "$RUNNER_TEMP/wrong.json"
+            jq -e 'length == 0' "$RUNNER_TEMP/wrong.json"
+          done
+      - name: Delete the copy
+        if: always()
+        working-directory: platforms/snowflake
+        run: |
+          snow dcm purge "$PROJECT" --target STAGING --force -x
+          snow dcm drop "$PROJECT" -x
+
+  deploy:
+    needs: verify
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: production
+    concurrency: &one-at-a-time
+      group: snowflake-production
+      queue: max  # otherwise an hourly run would push a waiting deployment out of the queue
+    permissions: *sign-in
+    env:
+      SNOWFLAKE_ACCOUNT: ${{ vars.SNOWFLAKE_ACCOUNT }}
+      SNOWFLAKE_USER: ORDERS_DEPLOYER_PRODUCTION
+      SNOWFLAKE_ROLE: ORDERS_DEPLOY_PRODUCTION
+    defaults:
+      run:
+        shell: bash
+        working-directory: platforms/snowflake
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/snowflake-cli
+      - run: snow dcm create --target PRODUCTION --if-not-exists -x
+      - run: snow dcm plan --target PRODUCTION --save-output -x
+      - name: Stop if the plan would delete data
+        run: |
+          jq -e '[.changeset[] | select(.type == "DROP" and (.object_id.domain | IN("DATABASE", "SCHEMA", "TABLE")))]
+            | if length > 0 then error("the plan drops \(map(.object_id.fqn))") else true end' out/plan_result.json
+      - run: snow dcm deploy --target PRODUCTION -x
+
+  # The newest commit on main may not have passed `verify`, so `run` uses the one that is in production
+  released:
+    needs: deploy
+    if: >-
+      !cancelled() && vars.DEPLOY_SNOWFLAKE == 'true' && vars.KAFKA_BOOTSTRAP_SERVERS != '' &&
+      (github.event_name == 'schedule' || needs.deploy.result == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      commit: ${{ steps.find.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: find
+        run: python3 scripts/deployed_commit.py snowflake.yml >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  run:
+    needs: released
+    # `deploy` is skipped in hourly runs, and a skipped job would skip this one too
+    if: ${{ !cancelled() && needs.released.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    environment: production
+    concurrency: *one-at-a-time
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.released.outputs.commit }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install --require-hashes -r requirements.lock
+      - name: Store what is new in the topic
+        run: bash platforms/snowflake/sink.sh
+        env:
+          SNOWFLAKE_ACCOUNT: ${{ vars.SNOWFLAKE_ACCOUNT }}
+          SNOWFLAKE_DATABASE: EVENTS
+          SINK_USER: ORDERS_SINK_SVC_PRODUCTION
+          SINK_ROLE: ORDERS_SINK
+          SINK_PRIVATE_KEY: ${{ secrets.SNOWFLAKE_SINK_PRIVATE_KEY }}
+          PIPELINE_BOOTSTRAP_SERVERS: ${{ vars.KAFKA_BOOTSTRAP_SERVERS }}
+          PIPELINE_REGISTRY_URL: ${{ vars.KAFKA_REGISTRY_URL }}
+          PIPELINE_REGISTRY_USERNAME: ${{ secrets.KAFKA_REGISTRY_USERNAME }}
+          PIPELINE_REGISTRY_PASSWORD: ${{ secrets.KAFKA_REGISTRY_PASSWORD }}
+          KAFKA_SECURITY_PROTOCOL: ${{ vars.KAFKA_SECURITY_PROTOCOL }}
+          KAFKA_SASL_MECHANISM: ${{ vars.KAFKA_SASL_MECHANISM }}
+          KAFKA_SASL_USERNAME: ${{ secrets.KAFKA_SASL_USERNAME }}
+          KAFKA_SASL_PASSWORD: ${{ secrets.KAFKA_SASL_PASSWORD }}

@@ -27,8 +27,11 @@ really holds (Snowflake, Databricks files) or repeats a few events that are then
    `repaired_and_replayed` is what would be sent. `unrecoverable` needs step 5.
 4. Run it again without `--dry-run`. Running it twice is safe: the second run skips what the first
    one sent. Add `--registry-url http://127.0.0.1:8081` if the events are Avro.
-5. For unrecoverable events, write a file `patch.json` that maps the `dlq_id` from step 1 to the full
-   corrected event, then add `--patch-file patch.json`. Keep the original `event_id`.
+5. For unrecoverable events, run `inspect --mode kafka --json` to see the whole `dlq_id`, reason and
+   payload. Write a file `patch.json` that maps each `dlq_id` to the full corrected event, then add
+   `--patch-file patch.json`. Keep the original `event_id`. `unused_patches` in the output lists ids
+   that matched nothing. If the payload is cut short, the event was too large for the DLQ: the reason
+   gives the partition and offset where the original topic still holds all of it, for 7 days.
 6. Check: `inspect` shows `REPLAYED`, and the backlog on the dashboard returns to 0.
 
 Only the core (Postgres) consumer writes to the DLQ. Cloud sinks skip the same events and receive the
@@ -44,7 +47,16 @@ This reads the topic and prints a query. Run it in Snowflake or Databricks; for 
 `--dialect kql --table OrdersRaw`. **No rows means the destination matches the topic.** Each row
 returned is a partition that is wrong. Stop producing first, or new events will show as a difference.
 On at-least-once tables (Zerobus, Fabric) `stored_rows` can be higher than `n`; that is expected as
-long as `distinct_offsets` equals `n`.
+long as `distinct_offsets` equals `n`. Rows older than the topic's oldest event are not checked.
+
+Postgres keeps one row per event, not per offset, and late events in a table of their own. Check it with
+
+```bash
+python src/cli/pipeline_cli.py reconcile --mode kafka --unique-view \
+  "(SELECT event_id FROM processed_events UNION SELECT event_id FROM late_events_quarantine) AS stored"
+```
+
+This works only while the topic still holds every event since the table was created.
 
 ## Alerts
 
@@ -66,6 +78,7 @@ The process exited. Read the end of its log, then:
 | `Snowflake rejected N row(s)` | Rows do not fit the table and were **not stored** | See [rejected rows](#snowflake-rejected-rows) |
 | `Kafka consumer error` | Not a passing broker problem | Check the brokers with `docker compose ps` |
 | Database error | Postgres was down longer than the retries last | Restore it, start the consumer |
+| `connection string is not valid` | `PIPELINE_PG_DSN` is malformed. It is not shown, as it holds the password | Fix it. In the password, write `%` as `%25` and `@` as `%40` |
 
 ### Sink falling behind
 
@@ -107,11 +120,16 @@ missing data. The log names the partitions and offsets. The topic cannot give th
 
 The consumer read events that it did not store, deduplicate, quarantine or dead-letter. This is a bug.
 Do not delete the topic. Save the log, then [prove what is missing](#prove-that-nothing-is-missing).
-To store it again, stop the consumer, move it back and start it:
+To store it again, stop the consumer, reset the watermarks, move the consumer back and start it:
 
 ```bash
+docker exec events-postgres psql -U pipeline -d events_dw \
+  -c "DELETE FROM consumer_watermarks WHERE group_id = 'orders-mergesink-v1'"
 python src/cli/pipeline_cli.py seek --mode kafka --offset 0
 ```
+
+Without the reset, the consumer judges the old events by today's watermark and sends those it had
+lost to the late quarantine. Events that are already stored count as duplicates.
 
 ## Snowflake rejected rows
 
@@ -130,11 +148,17 @@ So emptying a table is not enough: the old group offset would make the sink skip
 2. Stop the sink.
 3. Empty the destination **and** its stored offset: for Snowflake, truncate the table and call
    `client.drop_channel("orders.events.v1_p0")` in the SDK for each partition (there is no SQL for it).
-   For the Databricks volume, delete the topic's folder.
-4. Move the group back, then start the sink:
+   For the Databricks volume, first pause the `ingest-orders` job and `TRUNCATE TABLE orders_events`.
+   Then delete two folders in the volume: `orders.events.v1`, and `_checkpoints/volume/orders.events.v1`,
+   where the job remembers which file names it has already loaded.
+4. Move the group back, then start the sink. For Databricks the group is `orders-sink-databricks-files`:
    ```bash
    python src/cli/pipeline_cli.py seek --mode kafka --group-id orders-sink-snowflake --offset 0
    ```
+
+Never delete and re-create the topic under the same name while a sink keeps its stored offset. New
+events start again at offset 0, and the sink skips them as already stored. Use a new topic name, or
+reload every destination as described here.
 
 ## Lose or replace a broker
 

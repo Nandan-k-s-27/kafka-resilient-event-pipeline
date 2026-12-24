@@ -9,28 +9,55 @@ import base64
 import json
 import os
 import sqlite3
+import sys
 import threading
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, TypeVar
 
 from pydantic import ValidationError
 
 from pipeline.broker import BrokerClient, BrokerMessage
 from pipeline.metrics import PipelineMetrics
-from pipeline.models import DeadLetterEnvelope, OrderEvent, make_dlq_id
+from pipeline.models import REPLAY_MARKER, DeadLetterEnvelope, OrderEvent, make_dlq_id, record_time
 from pipeline.serde import EventDecoder, UndecodableEvent
-from pipeline.sink import SinkBackend
+from pipeline.sink import BatchCommitResult, SinkBackend
+
+# Kafka clients and brokers refuse messages over about 1 MB by default
+MAX_ENVELOPE_BYTES = 950_000
+
+T = TypeVar("T")
 
 
 def _is_transient_sink_error(exc: Exception) -> bool:
     if isinstance(exc, (sqlite3.OperationalError, TimeoutError, ConnectionError, OSError)):
         return True
-    # Walk the MRO: deadlocks and serialization failures subclass OperationalError
+    # Walk the MRO: deadlocks and serialization failures subclass OperationalError. UniqueViolation
+    # means that another consumer has just merged the same new event: the retry finds it and updates it.
     return any(
-        cls.__module__.startswith("psycopg") and cls.__name__ in {"OperationalError", "InterfaceError"}
+        cls.__module__.startswith("psycopg")
+        and cls.__name__ in {"OperationalError", "InterfaceError", "UniqueViolation"}
         for cls in type(exc).__mro__
     )
+
+
+def _envelope_bytes(env: DeadLetterEnvelope) -> bytes:
+    """Serialize for the DLQ. Base64 adds a third, so a large poison event can outgrow its own topic."""
+    data = env.model_dump_json().encode("utf-8")
+    if len(data) <= MAX_ENVELOPE_BYTES:
+        return data
+    raw = base64.b64decode(env.raw_payload_b64)
+    return env.model_copy(
+        update={
+            "raw_payload_b64": base64.b64encode(raw[:1024]).decode("ascii"),
+            "error_message": (
+                f"[only the first 1024 of {len(raw)} bytes are kept here; read the whole event from "
+                f"{env.original_topic} partition {env.original_partition} offset {env.original_offset}] "
+                f"{env.error_message}"
+            ),
+        }
+    ).model_dump_json().encode("utf-8")
 
 
 class ResilientOrderConsumer:
@@ -68,7 +95,7 @@ class ResilientOrderConsumer:
         self.metrics = metrics if metrics is not None else PipelineMetrics(sink=sink.name)
         self.decoder = decoder if decoder is not None else EventDecoder()
 
-        # Reload persisted watermarks so crash/rebalance never resets event-time state
+        # Persisted watermarks survive a crash. process_batch reads them again for every batch
         self.partition_max_event_ts: dict[int, datetime] = self.sink.load_watermarks(
             self.group_id, self.topic
         )
@@ -102,7 +129,9 @@ class ResilientOrderConsumer:
             )
 
         replay_marker = obj.pop("_dlq_replay_id", None)
-        replay_id = str(replay_marker) if replay_marker else None
+        # Only the replay CLI writes this marker, and always in this form
+        is_replay = isinstance(replay_marker, str) and REPLAY_MARKER.fullmatch(replay_marker)
+        replay_id = replay_marker if is_replay else None
 
         try:
             event = OrderEvent.model_validate(obj)
@@ -127,18 +156,35 @@ class ResilientOrderConsumer:
         valid_rows: list[dict[str, Any]],
         late_rows: list[dict[str, Any]],
         next_watermarks: dict[int, datetime],
-    ):
+    ) -> BatchCommitResult:
+        return self._with_retry(
+            lambda: self.sink.commit_batch(
+                valid_records=valid_rows,
+                late_records=late_rows,
+                group_id=self.group_id,
+                topic=self.topic,
+                watermarks=next_watermarks,
+            )
+        )
+
+    def _current_watermarks(self) -> dict[int, datetime]:
+        """Ours, or the stored ones where another consumer owned the partition and got further."""
+        merged = dict(self.partition_max_event_ts)
+        stored = self._with_retry(lambda: self.sink.load_watermarks(self.group_id, self.topic))
+        for partition, event_ts in stored.items():
+            merged[partition] = max(merged.get(partition, event_ts), event_ts)
+        return merged
+
+    def _with_retry(self, call: Callable[[], T]) -> T:
         for attempt in range(self.max_db_retries + 1):
             try:
-                return self.sink.commit_batch(
-                    valid_records=valid_rows,
-                    late_records=late_rows,
-                    group_id=self.group_id,
-                    topic=self.topic,
-                    watermarks=next_watermarks,
-                )
+                return call()
             except Exception as exc:
                 self.metrics.commit_failures += 1
+                print(
+                    f"[{self.sink.name}] database call failed (attempt {attempt + 1}): {exc!r}",
+                    file=sys.stderr, flush=True,
+                )
                 if not _is_transient_sink_error(exc) or attempt >= self.max_db_retries:
                     raise
                 self.metrics.retries_total += 1
@@ -159,10 +205,8 @@ class ResilientOrderConsumer:
         late_rows: list[dict[str, Any]] = []
         dlq_envelopes: list[DeadLetterEnvelope] = []
         max_offsets: dict[int, int] = {}
+        self.partition_max_event_ts = self._current_watermarks()
         next_watermarks: dict[int, datetime] = dict(self.partition_max_event_ts)
-
-        batch_ref_now = datetime.now(UTC)
-        future_cutoff = batch_ref_now + self.max_future_skew
 
         for msg in messages:
             max_offsets[msg.partition] = max(max_offsets.get(msg.partition, 0), msg.offset + 1)
@@ -179,6 +223,7 @@ class ResilientOrderConsumer:
             prod_ts_iso = prod_ts.isoformat(timespec="microseconds")
 
             # Guard watermark against poisoned future timestamps (clock skew / corrupted date)
+            future_cutoff = record_time(msg.timestamp_ms) + self.max_future_skew
             if evt_ts > future_cutoff:
                 dlq_envelopes.append(
                     DeadLetterEnvelope(
@@ -259,12 +304,12 @@ class ResilientOrderConsumer:
         for partition, event_ts in next_watermarks.items():
             self.metrics.record_watermark(partition, event_ts)
 
-        # 2. Emit ONLY newly quarantined late events to their original partition on the late topic
-        newly_quarantined_set = set(commit_res.newly_quarantined_ids)
+        # 2. Emit late events to their original partition on the late topic. A redelivered one is sent
+        # again: we may have died after the database commit and before sending it the first time.
+        to_emit = set(commit_res.late_offsets_to_emit)
         new_late_emitted = 0
         for lr in late_rows:
-            if lr["event_id"] in newly_quarantined_set:
-                newly_quarantined_set.discard(lr["event_id"])
+            if (lr["partition_id"], lr["kafka_offset"]) in to_emit:
                 self.broker.produce(
                     self.late_topic,
                     lr["order_id"],
@@ -278,7 +323,7 @@ class ResilientOrderConsumer:
             self.broker.produce(
                 self.dlq_topic,
                 env.dlq_id,
-                env.model_dump_json().encode("utf-8"),
+                _envelope_bytes(env),
             )
         if dlq_envelopes or new_late_emitted > 0:
             self.broker.flush()
@@ -367,7 +412,11 @@ class ResilientOrderConsumer:
             self.metrics.beat()
             if time.monotonic() >= next_lag_refresh:
                 # Keeps the Prometheus lag and throughput gauges live, not just set at shutdown
-                self._refresh_lag()
+                try:
+                    self._refresh_lag()
+                except Exception as exc:
+                    # Only a gauge depends on this. Reading and writing have their own error handling
+                    print(f"[{self.sink.name}] lag check failed: {exc}", file=sys.stderr, flush=True)
                 self.metrics.finished_at_epoch = time.perf_counter()
                 next_lag_refresh = time.monotonic() + lag_refresh_s
             msgs = self.broker.poll_batch(

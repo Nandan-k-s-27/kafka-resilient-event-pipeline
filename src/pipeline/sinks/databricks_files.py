@@ -67,8 +67,11 @@ class DatabricksVolume:
     def __init__(self, client: Any = None) -> None:
         if client is None:
             from databricks.sdk import WorkspaceClient
+            from databricks.sdk.config import Config
 
-            client = WorkspaceClient()  # reads DATABRICKS_HOST and its credentials
+            # Reads DATABRICKS_HOST and its credentials. The SDK retries for 5 minutes by default, as long
+            # as Kafka lets a consumer stay silent; the runner retries for ever, so give up here sooner.
+            client = WorkspaceClient(config=Config(retry_timeout_seconds=30))
         self._files = client.files
 
     def list_names(self, directory: str) -> list[str]:

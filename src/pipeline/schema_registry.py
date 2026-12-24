@@ -14,10 +14,12 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import struct
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 import requests
 
@@ -421,6 +423,18 @@ def serialize_avro_wire(payload: dict[str, Any], schema: dict[str, Any], schema_
     return encode_confluent_wire_bytes(schema_id, buf.getvalue())
 
 
+def registry_connection(url: str) -> tuple[str, dict[str, Any]]:
+    """The URL without credentials, so that no error message can show them, and the options to sign in.
+
+    PIPELINE_REGISTRY_USERNAME and PIPELINE_REGISTRY_PASSWORD keep them out of the URL altogether.
+    """
+    parts = urlsplit(url.rstrip("/"))
+    username = os.environ.get("PIPELINE_REGISTRY_USERNAME") or unquote(parts.username or "")
+    password = os.environ.get("PIPELINE_REGISTRY_PASSWORD") or unquote(parts.password or "")
+    base = parts._replace(netloc=parts.netloc.rpartition("@")[2]).geturl()
+    return base, {"auth": (username, password)} if username else {}
+
+
 def check_live_schema_registry(
     registry_url: str,
     subject: str,
@@ -430,9 +444,10 @@ def check_live_schema_registry(
     """Validate candidate schema against a live Confluent Schema Registry."""
     # Without a version suffix the registry checks against every version the mode requires
     suffix = "" if mode.upper().endswith("TRANSITIVE") else "/latest"
-    url = f"{registry_url.rstrip('/')}/compatibility/subjects/{subject}/versions{suffix}"
+    base, sign_in = registry_connection(registry_url)
     resp = requests.post(
-        url,
+        f"{base}/compatibility/subjects/{subject}/versions{suffix}",
+        **sign_in,
         params={"verbose": "true"},
         json={"schema": json.dumps(candidate_schema)},
         headers={"Content-Type": "application/vnd.schemaregistry.v1+json"},
@@ -459,9 +474,10 @@ def register_schema_with_registry(
     compatibility: str = "BACKWARD",
 ) -> int:
     """Set subject compatibility level and register an Avro schema; returns schema_id."""
-    base = registry_url.rstrip("/")
+    base, sign_in = registry_connection(registry_url)
     cfg_resp = requests.put(
         f"{base}/config/{subject}",
+        **sign_in,
         json={"compatibility": compatibility},
         headers={"Content-Type": "application/vnd.schemaregistry.v1+json"},
         timeout=10,
@@ -469,6 +485,7 @@ def register_schema_with_registry(
     cfg_resp.raise_for_status()
     reg_resp = requests.post(
         f"{base}/subjects/{subject}/versions",
+        **sign_in,
         json={"schema": json.dumps(schema)},
         headers={"Content-Type": "application/vnd.schemaregistry.v1+json"},
         timeout=10,

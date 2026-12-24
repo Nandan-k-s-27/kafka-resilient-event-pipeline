@@ -8,6 +8,8 @@
 
 Use one path per table. Always query `orders_events_unique`.
 
+**[The pipeline](../../docs/cicd.md) does everything below for the volume path.** By hand:
+
 ```bash
 cd platforms/databricks && databricks bundle deploy --target dev --var catalog=<catalog>
 cd ../.. && pip install -e ".[databricks]"
@@ -19,9 +21,12 @@ In `dev`, Databricks prefixes names with your user name. Copy the real volume pa
 **Volume path:**
 ```bash
 python src/cli/pipeline_cli.py sink databricks-files --mode kafka --linger-s 10 --batch-size 5000 \
-  --volume-path /Volumes/<catalog>/<schema>/landing --metrics-port 9110
+  --volume-path /Volumes/<catalog>/<schema>/landing --drain
 cd platforms/databricks && databricks bundle run ingest_orders
 ```
+`--drain` stores what is in the topic and stops. Leave it out for a sink that keeps running, and add
+`--metrics-port 9110`.
+
 Larger batches mean fewer small files. Never delete the newest file in a `partition=N` folder: its
 name is how the sink knows where to resume.
 

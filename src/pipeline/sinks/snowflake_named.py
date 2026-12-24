@@ -24,6 +24,8 @@ class SnowflakeNamedChannelSink:
         self._commit_timeout_s = commit_timeout_s
         self._channels: dict[int, Any] = {}
         self._errors_at_open: dict[int, int] = {}
+        # Partitions with a write whose outcome we have not seen
+        self._unconfirmed: set[int] = set()
 
     @classmethod
     def connect(
@@ -43,12 +45,17 @@ class SnowflakeNamedChannelSink:
     def committed_offset(self, partition: int) -> int | None:
         channel, status = self._client.open_channel(f"{self._topic}_p{partition}")
         self._channels[partition] = channel
+        if partition in self._unconfirmed:
+            # A row rejected just before the confirmation was lost is already in the new count, and the
+            # offset has moved past it. So compare with the count from before that write
+            self._check_rejected(partition, status, "the last batch")
         self._errors_at_open[partition] = status.rows_error_count
         token = status.latest_committed_offset_token
         return int(token) if token is not None else None
 
     def write_batch(self, partition: int, rows: list[dict[str, Any]], first: int, last: int) -> None:
         channel = self._channels[partition]
+        self._unconfirmed.add(partition)
         # Unquoted Snowflake identifiers are upper case
         upper = [{key.upper(): value for key, value in row.items()} for row in rows]
         start = first
@@ -63,13 +70,16 @@ class SnowflakeNamedChannelSink:
             timeout_seconds=self._commit_timeout_s,
         )
         # A row that does not fit the table is dropped while the token still moves past it
-        status = channel.get_channel_status()
+        self._check_rejected(partition, channel.get_channel_status(), f"offsets {first}-{last}")
+
+    def _check_rejected(self, partition: int, status: Any, where: str) -> None:
         rejected = status.rows_error_count - self._errors_at_open[partition]
         if rejected > 0:
             raise RowsRejected(
-                f"Snowflake rejected {rejected} row(s) in partition {partition}, offsets "
-                f"{first}-{last}: {status.last_error_message}"
+                f"Snowflake rejected {rejected} row(s) in partition {partition}, {where}: "
+                f"{status.last_error_message}"
             )
+        self._unconfirmed.discard(partition)
 
     def close(self) -> None:
         self._client.close()

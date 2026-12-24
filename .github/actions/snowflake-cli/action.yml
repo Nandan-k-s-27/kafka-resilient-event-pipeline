@@ -1,0 +1,17 @@
+name: Snowflake CLI
+description: Installs the locked version of the CLI, apart from the pipeline's own packages
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+    # Only `snow` goes on the PATH: the environment's own `python` must not hide the pipeline's
+    - shell: bash
+      run: |
+        python -m venv "$RUNNER_TEMP/snowflake-cli"
+        "$RUNNER_TEMP/snowflake-cli/bin/pip" install --require-hashes -r platforms/snowflake/cli.lock
+        mkdir -p "$RUNNER_TEMP/bin"
+        ln -s "$RUNNER_TEMP/snowflake-cli/bin/snow" "$RUNNER_TEMP/bin/snow"
+        echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"

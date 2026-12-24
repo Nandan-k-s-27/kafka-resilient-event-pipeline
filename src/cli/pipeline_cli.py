@@ -15,7 +15,7 @@ import typer
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from pipeline.broker import BrokerClient, KafkaKRaftBroker, LocalPartitionedBroker
+from pipeline.broker import BrokerClient, BrokerMode, KafkaKRaftBroker, LocalPartitionedBroker
 from pipeline.consumer import ResilientOrderConsumer
 from pipeline.metrics import PipelineMetrics, start_metrics_server
 from pipeline.producer import (
@@ -24,7 +24,7 @@ from pipeline.producer import (
     replay_events,
     replay_events_from_jsonl,
 )
-from pipeline.reconcile import expected_offsets, reconcile_query
+from pipeline.reconcile import expected_offsets, reconcile_query, unique_query
 from pipeline.schema_registry import load_schema
 from pipeline.serde import EventDecoder
 from pipeline.sink import PostgresMergeSink, SinkBackend, SqliteMergeSink
@@ -41,7 +41,7 @@ app = typer.Typer(
 
 
 def _broker(
-    mode: str, broker_dir: Path, bootstrap_servers: str, instance_id: str | None = None
+    mode: BrokerMode, broker_dir: Path, bootstrap_servers: str, instance_id: str | None = None
 ) -> BrokerClient:
     if mode == "kafka":
         return KafkaKRaftBroker(bootstrap_servers, instance_id=instance_id)
@@ -109,7 +109,7 @@ def _cloud_sink(target: str, topic: str, volume_path: str | None) -> CloudSink:
 @app.command()
 def produce(
     topic: str = typer.Option("orders.events.v1"),
-    mode: str = typer.Option("local", help="local or kafka"),
+    mode: BrokerMode = typer.Option(BrokerMode.local),
     broker_dir: Path = typer.Option(Path(".local_broker")),
     bootstrap_servers: str = typer.Option("127.0.0.1:9092", envvar="PIPELINE_BOOTSTRAP_SERVERS"),
     input_file: Path | None = typer.Option(None, help="Optional JSONL event log to replay"),
@@ -132,7 +132,7 @@ def produce(
     broker = _broker(mode, broker_dir, bootstrap_servers)
     try:
         if input_file is not None:
-            stats = replay_events_from_jsonl(broker, topic, input_file, rate_eps=rate_eps)
+            stats = replay_events_from_jsonl(broker, topic, input_file, rate_eps=rate_eps, encode=encode)
         else:
             stats = replay_events(
                 broker,
@@ -161,12 +161,12 @@ def consume(
     group_id: str = typer.Option("orders-mergesink-v1"),
     instance_id: str | None = typer.Option(None, help="Static member id: faster restart after a crash"),
     registry_url: str | None = typer.Option(None, envvar="PIPELINE_REGISTRY_URL", help="Schema Registry, needed to read Avro events"),
-    mode: str = typer.Option("local", help="local or kafka"),
+    mode: BrokerMode = typer.Option(BrokerMode.local),
     broker_dir: Path = typer.Option(Path(".local_broker")),
     bootstrap_servers: str = typer.Option("127.0.0.1:9092", envvar="PIPELINE_BOOTSTRAP_SERVERS"),
     db_path: Path = typer.Option(Path("data/events_sink.db")),
     pg_dsn: str | None = typer.Option(None, envvar="PIPELINE_PG_DSN"),
-    batch_size: int = typer.Option(500),
+    batch_size: int = typer.Option(500, min=1),
     watermark_minutes: int = typer.Option(10),
     max_future_skew_minutes: int = typer.Option(5),
     metrics_port: int = typer.Option(0, help="Expose Prometheus /metrics on this port (e.g. 9108)"),
@@ -212,13 +212,13 @@ def sink(
     group_id: str | None = typer.Option(None, help="Default: orders-sink-<target>"),
     instance_id: str | None = typer.Option(None, help="Static member id: faster restart after a crash"),
     registry_url: str | None = typer.Option(None, envvar="PIPELINE_REGISTRY_URL", help="Schema Registry, needed to read Avro events"),
-    mode: str = typer.Option("local", help="local or kafka"),
+    mode: BrokerMode = typer.Option(BrokerMode.local),
     broker_dir: Path = typer.Option(Path(".local_broker")),
     bootstrap_servers: str = typer.Option("127.0.0.1:9092", envvar="PIPELINE_BOOTSTRAP_SERVERS"),
     volume_path: str | None = typer.Option(
         None, help="databricks-files: /Volumes/<catalog>/<schema>/<volume>/..., or a local folder"
     ),
-    batch_size: int = typer.Option(500),
+    batch_size: int = typer.Option(500, min=1),
     linger_s: float = typer.Option(0.5, help="Longest wait to fill a batch"),
     metrics_port: int = typer.Option(0, help="Expose Prometheus /metrics on this port"),
     drain: bool = typer.Option(False, help="Exit once the topic is fully stored"),
@@ -253,35 +253,52 @@ def sink(
 @app.command()
 def reconcile(
     table: str = typer.Option("orders_events", help="Destination table to check"),
+    unique_view: str | None = typer.Option(None, help="Check this one-row-per-event view instead"),
     dialect: str = typer.Option("sql", help="sql (Snowflake, Databricks) or kql (Fabric)"),
     topic: str = typer.Option("orders.events.v1"),
     registry_url: str | None = typer.Option(None, envvar="PIPELINE_REGISTRY_URL"),
-    mode: str = typer.Option("local", help="local or kafka"),
+    mode: BrokerMode = typer.Option(BrokerMode.local),
     broker_dir: Path = typer.Option(Path(".local_broker")),
     bootstrap_servers: str = typer.Option("127.0.0.1:9092", envvar="PIPELINE_BOOTSTRAP_SERVERS"),
 ) -> None:
     """Read the topic and print a query that returns no rows if the destination matches it."""
     broker = _broker(mode, broker_dir, bootstrap_servers)
     try:
-        expected = expected_offsets(broker.read_all_messages(topic), EventDecoder(registry_url))
+        # No group is needed for this; the name only fills the client's required setting
+        oldest = {p: o.low for p, o in broker.get_offsets(topic, "orders-reconcile").items()}
+        expected = expected_offsets(broker.iter_all_messages(topic), EventDecoder(registry_url))
     finally:
         broker.close()
-    print(reconcile_query(expected, table, dialect))
+    if unique_view and any(oldest.values()):
+        raise typer.BadParameter(
+            "retention has already deleted events from this topic, so it no longer says how many the "
+            "view should hold. Check the table with --table instead."
+        )
+    if unique_view:
+        print(unique_query(expected, unique_view, dialect))
+    else:
+        print(reconcile_query(expected, table, dialect, oldest=oldest))
 
 
 @app.command()
 def seek(
     topic: str = typer.Option("orders.events.v1"),
     group_id: str = typer.Option("orders-mergesink-v1"),
-    offset: int = typer.Option(0, help="Target offset to apply across all 3 partitions"),
-    mode: str = typer.Option("local"),
+    offset: int = typer.Option(0, min=0, help="Target offset for every partition, or the nearest it still holds"),
+    mode: BrokerMode = typer.Option(BrokerMode.local),
     broker_dir: Path = typer.Option(Path(".local_broker")),
     bootstrap_servers: str = typer.Option("127.0.0.1:9092", envvar="PIPELINE_BOOTSTRAP_SERVERS"),
 ) -> None:
     """Reset consumer group offsets across partitions for controlled replay."""
     broker = _broker(mode, broker_dir, bootstrap_servers)
     try:
-        targets = {0: offset, 1: offset, 2: offset}
+        if isinstance(broker, LocalPartitionedBroker) and not broker.has_topic(topic):
+            raise typer.BadParameter(f"no topic {topic}")
+        current = broker.get_offsets(topic, group_id)
+        if not current:
+            raise typer.BadParameter(f"no topic {topic}")
+        # Clamped: an offset that retention has deleted would be reported as data loss
+        targets = {p: min(max(offset, o.low), o.high) for p, o in current.items()}
         broker.seek_offsets(topic, group_id, targets)
         lag = broker.get_lag(topic, group_id)
     finally:
@@ -293,7 +310,7 @@ def seek(
 def status(
     topic: str = typer.Option("orders.events.v1"),
     group_id: str = typer.Option("orders-mergesink-v1"),
-    mode: str = typer.Option("local"),
+    mode: BrokerMode = typer.Option(BrokerMode.local),
     broker_dir: Path = typer.Option(Path(".local_broker")),
     bootstrap_servers: str = typer.Option("127.0.0.1:9092", envvar="PIPELINE_BOOTSTRAP_SERVERS"),
     db_path: Path = typer.Option(Path("data/events_sink.db")),

@@ -15,7 +15,7 @@ from pipeline.broker import LocalPartitionedBroker
 from pipeline.consumer import ResilientOrderConsumer
 from pipeline.metrics import PipelineMetrics
 from pipeline.producer import json_encoder, replay_events
-from pipeline.reconcile import expected_offsets, reconcile_query, reconcile_rows
+from pipeline.reconcile import expected_offsets, reconcile_query, reconcile_rows, unique_query
 from pipeline.serde import EventDecoder
 from pipeline.sink import SqliteMergeSink
 from pipeline.sinks.base import RowsRejected
@@ -214,6 +214,28 @@ def test_reconcile_query_finds_damage(broker, damage: str, is_wrong: bool) -> No
     db.executemany("INSERT INTO t VALUES (?, ?)", list(expected))
     db.execute(damage)
     assert bool(db.execute(reconcile_query(expected, "t")).fetchall()) is is_wrong
+
+
+@pytest.mark.parametrize(
+    ("damage", "is_wrong"),
+    [
+        ("SELECT 1", False),
+        ("DELETE FROM v WHERE rowid = 1", True),
+        ("INSERT INTO v SELECT * FROM v WHERE rowid = 1", True),
+        # The count is right again, but one event is missing and another is there twice
+        ("UPDATE v SET event_id = (SELECT event_id FROM v WHERE rowid = 2) WHERE rowid = 1", True),
+    ],
+    ids=["intact", "lost", "repeated", "swapped"],
+)
+def test_unique_query_finds_damage(broker, damage: str, is_wrong: bool) -> None:
+    _fill(broker, malformed_rate=0.02, duplicate_rate=0.05)
+    expected = expected_offsets(broker.read_all_messages(TOPIC), EventDecoder())
+    assert len(set(expected.values())) < len(expected)
+    db = sqlite3.connect(":memory:")
+    db.execute("CREATE TABLE v (event_id TEXT)")
+    db.executemany("INSERT INTO v VALUES (?)", [(e,) for e in set(expected.values())])
+    db.execute(damage)
+    assert bool(db.execute(unique_query(expected, "v")).fetchall()) is is_wrong
 
 
 @pytest.mark.parametrize("seed", range(5))

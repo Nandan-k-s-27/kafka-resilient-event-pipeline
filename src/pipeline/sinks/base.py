@@ -8,7 +8,7 @@ from typing import Any, Protocol
 from pydantic import ValidationError
 
 from pipeline.broker import BrokerMessage
-from pipeline.models import OrderEvent
+from pipeline.models import OrderEvent, record_time
 from pipeline.serde import EventDecoder, UndecodableEvent
 
 MAX_FUTURE_SKEW = timedelta(minutes=5)
@@ -46,9 +46,7 @@ def to_row(msg: BrokerMessage, decoder: EventDecoder) -> dict[str, Any] | None:
         event = OrderEvent.model_validate(obj)
     except (UndecodableEvent, ValidationError):
         return None
-    # Judged against the record's own timestamp, not the clock, so that every sink and every
-    # replay reaches the same verdict on the same record.
-    if event.event_ts > datetime.fromtimestamp(msg.timestamp_ms / 1000, UTC) + MAX_FUTURE_SKEW:
+    if event.event_ts > record_time(msg.timestamp_ms) + MAX_FUTURE_SKEW:
         return None
     return {
         "event_id": event.event_id,

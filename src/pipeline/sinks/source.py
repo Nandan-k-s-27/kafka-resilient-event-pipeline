@@ -10,7 +10,7 @@ from pipeline.broker import (
     KafkaKRaftBroker,
     LocalPartitionedBroker,
     PartitionOffsets,
-    is_transient_kafka_error,
+    is_transient_poll_error,
     kafka_client_config,
     read_offsets,
 )
@@ -69,7 +69,7 @@ class KafkaSource:
             err = m.error()
             if err is None:
                 out.append(KafkaKRaftBroker.to_message(m))
-            elif not is_transient_kafka_error(err):
+            elif not is_transient_poll_error(err):
                 raise RuntimeError(f"Kafka consumer error on {self.topic}: {err}")
         return out
 
@@ -81,6 +81,8 @@ class KafkaSource:
     def commit(self, partition: int, next_offset: int) -> None:
         from confluent_kafka import TopicPartition
 
+        if partition not in {tp.partition for tp in self._consumer.assignment()}:
+            return  # another member owns it now, and may already be further on
         self._consumer.commit(
             offsets=[TopicPartition(self.topic, partition, next_offset)], asynchronous=False
         )

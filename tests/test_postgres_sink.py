@@ -89,3 +89,74 @@ def test_merge_keeps_newest_version_and_audit_upserts(sink: PostgresMergeSink) -
     for status in ("UNRECOVERABLE", "REPLAYED"):
         sink.record_dlq_replay("dlq_x", "t", 0, 0, "MALFORMED_JSON", "m", status)
     assert sink.get_dlq_audit_map() == {"dlq_x": "REPLAYED"}
+
+
+def _late_rows(sink: PostgresMergeSink) -> list[tuple]:
+    with sink._get_conn().cursor() as cur:
+        cur.execute("SELECT event_id, amount_cents, kafka_offset FROM late_events_quarantine")
+        return cur.fetchall()
+
+
+def test_late_events_are_published_again_after_a_crash_and_keep_the_newest(sink: PostgresMergeSink) -> None:
+    now = datetime.now(UTC)
+
+    def late(offset: int, amount: int, hours: int) -> dict:
+        ts = (now - timedelta(hours=hours)).isoformat()
+        return {
+            "event_id": "evt_late", "event_type": "order.paid", "order_id": "ord_0001", "customer_id": "cus_0001",
+            "amount_cents": amount, "currency": "USD", "event_ts": ts, "produced_at": ts, "watermark_ts": ts,
+            "lateness_seconds": 1.0, "partition_id": 0, "kafka_offset": offset,
+        }
+
+    def commit(*rows: dict):
+        r = sink.commit_batch([], list(rows), "g", "t", {})
+        return len(r.newly_quarantined_ids), r.late_duplicates_deduped, r.late_offsets_to_emit
+
+    assert commit(late(1, 10, 3)) == (1, 0, [(0, 1)])
+    assert commit(late(1, 10, 3)) == (0, 1, [(0, 1)]), "redelivered: publish again, store once"
+    assert commit(late(2, 10, 3)) == (0, 1, []), "the producer sent it twice: a plain duplicate"
+    assert commit(late(3, 20, 2)) == (1, 0, [(0, 3)])
+    assert commit(late(4, 30, 4)) == (0, 1, []), "older than the one we hold"
+    assert _late_rows(sink) == [("evt_late", 20, 3)]
+
+
+def test_a_forged_envelope_the_audit_table_cannot_hold_is_skipped(sink: PostgresMergeSink, tmp_path) -> None:
+    import base64
+    import json
+
+    from cli.dlq_replay import replay_dlq_messages
+    from pipeline.broker import LocalPartitionedBroker
+    from pipeline.models import DeadLetterEnvelope
+
+    now = datetime.now(UTC).isoformat()
+    event = {
+        "event_id": "evt_0001", "event_type": "order.paid", "order_id": "ord_0001", "customer_id": "cus_0001",
+        "amount_cents": -5, "currency": "USD", "event_ts": now, "produced_at": now,
+    }
+    broker = LocalPartitionedBroker(tmp_path / "broker")
+    for dlq_id, topic in (("dlq_" + "x" * 200, "t"), ("dlq_a", "t" * 129), ("dlq_ok", "t")):
+        letter = DeadLetterEnvelope(
+            dlq_id=dlq_id, original_topic=topic, original_partition=0, original_offset=1,
+            raw_payload_b64=base64.b64encode(json.dumps(event).encode()).decode(),
+            error_code="SCHEMA_VALIDATION_ERROR", error_message="x",
+        )
+        broker.produce("orders.events.dlq", "k", letter.model_dump_json().encode(), 0)
+    stats = replay_dlq_messages(broker, sink)
+    broker.close()
+    assert (stats["invalid_envelopes"], stats["repaired_and_replayed"]) == (2, 1)
+
+
+def test_a_network_that_goes_silent_raises_instead_of_blocking() -> None:
+    import socket
+    import time
+
+    import psycopg
+
+    # Accepts the connection and never answers, like a host behind a dropped route
+    with socket.create_server(("127.0.0.1", 0)) as silent:
+        port = silent.getsockname()[1]
+        dead = PostgresMergeSink(f"postgresql://u:p@127.0.0.1:{port}/db?connect_timeout=2")
+        started = time.monotonic()
+        with pytest.raises(psycopg.OperationalError):
+            dead.load_watermarks("g", "t")
+    assert time.monotonic() - started < 10

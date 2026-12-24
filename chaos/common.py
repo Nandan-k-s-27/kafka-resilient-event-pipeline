@@ -96,6 +96,23 @@ class Worker:
         return sum(map(int, found))
 
 
+class _Checked(threading.Thread):
+    """`join` raises what the thread raised, so a drill cannot pass on half of its traffic."""
+
+    error: BaseException | None = None
+
+    def run(self) -> None:
+        try:
+            super().run()
+        except BaseException as exc:
+            self.error = exc
+
+    def join(self, timeout: float | None = None) -> None:
+        super().join(timeout)
+        if self.error is not None:
+            raise self.error
+
+
 class Run:
     """An isolated run: `with Run("name") as run:` cleans up its topics, group and database."""
 
@@ -201,7 +218,7 @@ class Run:
             finally:
                 broker.close()
 
-        thread = threading.Thread(target=work, daemon=True)
+        thread = _Checked(target=work, daemon=True)
         thread.start()
         return thread
 

@@ -6,9 +6,9 @@
       "type": "Eventhouse",
       "properties": {
         "dataIngestionMode": "ProcessedIngestion",
-        "workspaceId": "<WORKSPACE_ID>",
-        "itemId": "<KQL_DATABASE_ID>",
-        "databaseName": "<KQL_DATABASE_NAME>",
+        "workspaceId": "00000000-0000-0000-0000-000000000000",
+        "itemId": "9e2f7b64-1a3d-4c58-b0e6-d47c81f5a923",
+        "databaseName": "Orders",
         "tableName": "OrdersRaw",
         "inputSerialization": { "type": "Json", "properties": { "encoding": "UTF8" } }
       },

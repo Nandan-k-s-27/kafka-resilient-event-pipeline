@@ -1,0 +1,156 @@
+# Off until `python scripts/setup_cicd.py databricks` has run. See docs/cicd.md.
+#
+#   verify  deploys a throwaway copy, sends real events through it, compares it with the topic, deletes it
+#   deploy  the same bundle to production, after a merge
+#   run     every hour: stores what is new in Kafka and loads it
+name: Databricks
+
+on:
+  pull_request:
+    branches: [main]
+    paths: &paths
+      - platforms/databricks/**
+      - src/pipeline/**
+      - src/cli/pipeline_cli.py
+      - pyproject.toml
+      - requirements.lock
+      - .github/actions/**
+      - .github/workflows/databricks.yml
+  push:
+    branches: [main]
+    paths: *paths
+  schedule:
+    - cron: "7 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash  # adds pipefail, so a failed query cannot look like an empty one
+
+jobs:
+  verify:
+    # Pull requests from forks get no credentials, so there is nothing to run
+    if: >-
+      vars.DEPLOY_DATABRICKS == 'true' && github.event_name != 'schedule' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: staging
+    env:
+      DATABRICKS_HOST: ${{ vars.DATABRICKS_HOST }}
+      DATABRICKS_CLIENT_ID: ${{ vars.DATABRICKS_CLIENT_ID }}
+      DATABRICKS_CLIENT_SECRET: ${{ secrets.DATABRICKS_CLIENT_SECRET }}
+      DATABRICKS_WAREHOUSE_ID: ${{ vars.DATABRICKS_WAREHOUSE_ID }}
+      BUNDLE_VAR_catalog: ${{ vars.DATABRICKS_CATALOG }}
+      BUNDLE_VAR_schema: orders_ci_${{ github.run_id }}_${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/test-events
+        with:
+          lock: requirements.lock
+      - uses: databricks/setup-cli@29d6ef6fff8633171b332ddf59dcf0989cb3c42f  # v1.33.0, pinned: this job holds deploy credentials
+      - name: Deploy a throwaway copy
+        run: databricks bundle deploy --target ci
+        working-directory: platforms/databricks
+      - name: Store the topic in the volume
+        run: |
+          python src/cli/pipeline_cli.py sink databricks-files --mode kafka --drain \
+            --volume-path "/Volumes/$BUNDLE_VAR_catalog/$BUNDLE_VAR_schema/landing"
+      - name: Load the volume into Delta
+        run: databricks bundle run ingest_orders --target ci
+        working-directory: platforms/databricks
+      - name: Compare the table and the unique view with the topic
+        run: |
+          table="$BUNDLE_VAR_catalog.$BUNDLE_VAR_schema.orders_events"
+          python src/cli/pipeline_cli.py reconcile --mode kafka --table "$table" | python platforms/databricks/query.py
+          python src/cli/pipeline_cli.py reconcile --mode kafka --unique-view "${table}_unique" | python platforms/databricks/query.py
+      - name: Delete the copy
+        if: always()
+        run: databricks bundle destroy --target ci --auto-approve
+        working-directory: platforms/databricks
+
+  deploy:
+    needs: verify
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: production
+    concurrency: &one-at-a-time
+      group: databricks-production
+      queue: max  # otherwise an hourly run would push a waiting deployment out of the queue
+    env: &production
+      DATABRICKS_HOST: ${{ vars.DATABRICKS_HOST }}
+      DATABRICKS_CLIENT_ID: ${{ vars.DATABRICKS_CLIENT_ID }}
+      DATABRICKS_CLIENT_SECRET: ${{ secrets.DATABRICKS_CLIENT_SECRET }}
+      BUNDLE_VAR_catalog: ${{ vars.DATABRICKS_CATALOG }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: platforms/databricks
+    steps:
+      - uses: actions/checkout@v7
+      - uses: databricks/setup-cli@29d6ef6fff8633171b332ddf59dcf0989cb3c42f  # v1.33.0
+      - run: databricks bundle plan --target prod
+      # Without --auto-approve this stops if it would delete a schema or a volume
+      - run: databricks bundle deploy --target prod
+      - name: Create the table and the view
+        run: databricks bundle run ingest_orders --target prod
+
+  # The newest commit on main may not have passed `verify`, so `run` uses the one that is in production
+  released:
+    needs: deploy
+    if: >-
+      !cancelled() && vars.DEPLOY_DATABRICKS == 'true' && vars.KAFKA_BOOTSTRAP_SERVERS != '' &&
+      (github.event_name == 'schedule' || needs.deploy.result == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      commit: ${{ steps.find.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: find
+        run: python3 scripts/deployed_commit.py databricks.yml >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  run:
+    needs: released
+    # `deploy` is skipped in hourly runs, and a skipped job would skip this one too
+    if: ${{ !cancelled() && needs.released.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    environment: production
+    # Two volume sinks at once could write overlapping files
+    concurrency: *one-at-a-time
+    env: *production
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.released.outputs.commit }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install --require-hashes -r requirements.lock
+      - uses: databricks/setup-cli@29d6ef6fff8633171b332ddf59dcf0989cb3c42f  # v1.33.0
+      - name: Store what is new in the topic
+        env:
+          PIPELINE_BOOTSTRAP_SERVERS: ${{ vars.KAFKA_BOOTSTRAP_SERVERS }}
+          PIPELINE_REGISTRY_URL: ${{ vars.KAFKA_REGISTRY_URL }}
+          PIPELINE_REGISTRY_USERNAME: ${{ secrets.KAFKA_REGISTRY_USERNAME }}
+          PIPELINE_REGISTRY_PASSWORD: ${{ secrets.KAFKA_REGISTRY_PASSWORD }}
+          KAFKA_SECURITY_PROTOCOL: ${{ vars.KAFKA_SECURITY_PROTOCOL }}
+          KAFKA_SASL_MECHANISM: ${{ vars.KAFKA_SASL_MECHANISM }}
+          KAFKA_SASL_USERNAME: ${{ secrets.KAFKA_SASL_USERNAME }}
+          KAFKA_SASL_PASSWORD: ${{ secrets.KAFKA_SASL_PASSWORD }}
+        run: |
+          python src/cli/pipeline_cli.py sink databricks-files --mode kafka --drain --linger-s 10 --batch-size 5000 \
+            --volume-path "/Volumes/$BUNDLE_VAR_catalog/orders/landing"
+      - name: Load the volume into Delta
+        run: databricks bundle run ingest_orders --target prod
+        working-directory: platforms/databricks

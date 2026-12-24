@@ -8,13 +8,13 @@ endif
 
 schema-check:
 	$(PYTHON) scripts/check_schema_compatibility.py --baseline schemas/order_event_v1.avsc --candidate schemas/order_event_v2_compatible.avsc --compatibility BACKWARD
-	$(PYTHON) scripts/check_schema_compatibility.py --baseline schemas/order_event_v1.avsc --baseline schemas/order_event_v2_compatible.avsc --candidate schemas/order_event_v2_compatible.avsc --compatibility BACKWARD_TRANSITIVE
+	$(PYTHON) scripts/check_schema_compatibility.py --baseline-ref origin/main --baseline schemas/order_event_v1.avsc --baseline schemas/order_event_v2_compatible.avsc --candidate schemas/order_event_v2_compatible.avsc --compatibility BACKWARD_TRANSITIVE
 
 schema-register:
 	$(PYTHON) scripts/register_schemas.py --registry-url http://127.0.0.1:8081 --subject orders.events.v1-value --schema schemas/order_event_v1.avsc
 
 chaos:
-	$(PYTHON) scripts/run_chaos_suite.py
+	$(PYTHON) scripts/run_chaos_suite.py --write-log
 
 # Needs the live cluster: make docker-up. One at a time, because drills break shared services.
 chaos-live:
@@ -46,4 +46,4 @@ docker-observability:
 	docker compose --profile observability up -d
 
 docker-down:
-	docker compose --profile registry --profile observability down -v
+	docker compose --profile app --profile registry --profile observability down -v

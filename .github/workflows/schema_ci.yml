@@ -36,6 +36,12 @@ jobs:
       - name: Lint
         run: ruff check src chaos scripts tests platforms
 
+      - name: Check the workflows
+        # actionlint does not know `queue` yet, which GitHub added in May 2026
+        run: |
+          docker run --rm -v "$PWD:/repo:ro" -w /repo rhysd/actionlint:1.7.12 -color \
+            -ignore 'unexpected key "queue" for "concurrency" section'
+
       - name: Parse every Avro schema with fastavro
         run: |
           python -c "
@@ -53,9 +59,15 @@ jobs:
             --candidate schemas/order_event_v2_compatible.avsc \
             --compatibility BACKWARD
 
-      - name: Enforce BACKWARD_TRANSITIVE compatibility (must PASS for v1 + v2 -> v2)
+      # Against main, not against this checkout: a schema is always compatible with itself
+      - name: Every schema can still read what the published versions wrote
+        env:
+          PUBLISHED: ${{ github.event_name == 'pull_request' && 'origin/main' || github.event.before }}
         run: |
-          python scripts/check_schema_compatibility.py \
+          python scripts/check_schema_compatibility.py --baseline-ref "$PUBLISHED" \
+            --baseline schemas/order_event_v1.avsc \
+            --candidate schemas/order_event_v1.avsc
+          python scripts/check_schema_compatibility.py --baseline-ref "$PUBLISHED" \
             --baseline schemas/order_event_v1.avsc \
             --baseline schemas/order_event_v2_compatible.avsc \
             --candidate schemas/order_event_v2_compatible.avsc \
@@ -71,16 +83,6 @@ jobs:
             exit 1
           else
             echo "SUCCESS: Breaking schema change rejected cleanly before merge."
-          fi
-
-      - name: Gate PR edits to baseline order_event_v1.avsc against main
-        if: github.event_name == 'pull_request'
-        run: |
-          if git show origin/main:schemas/order_event_v1.avsc > /tmp/baseline_v1.avsc 2>/dev/null; then
-            python scripts/check_schema_compatibility.py \
-              --baseline /tmp/baseline_v1.avsc \
-              --candidate schemas/order_event_v1.avsc \
-              --compatibility BACKWARD
           fi
 
       - name: Validate Compose, Prometheus and Alertmanager config, and test the alert rules

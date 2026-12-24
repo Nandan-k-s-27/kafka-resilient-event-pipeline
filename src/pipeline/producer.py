@@ -290,11 +290,12 @@ def replay_events_from_jsonl(
     rate_eps: float = 0.0,
     restamp_produced_at: bool = True,
     batch_size: int = 500,
+    encode: Encoder = json_encoder,
 ) -> dict[str, Any]:
     """Replay a real JSONL event log file onto Kafka/WAL at a controlled rate.
 
     Preserves malformed lines verbatim so downstream poison-pill/DLQ paths are
-    exercised realistically.
+    exercised realistically. An object that `encode` cannot express is sent as JSON.
     """
     broker.ensure_topic(topic, partitions=3)
     t_start = time.perf_counter()
@@ -312,25 +313,28 @@ def replay_events_from_jsonl(
                 broker.produce(topic, k, val)
         pending.clear()
 
-    with Path(input_path).open("r", encoding="utf-8", errors="replace") as f:
+    with Path(input_path).open("rb") as f:
         for line in f:
-            stripped = line.strip()
+            stripped = line.removeprefix(b"\xef\xbb\xbf" if sent == 0 else b"").strip()
             if not stripped:
                 continue
             key: str | None = None
             raw_bytes: bytes
             try:
-                obj = json.loads(stripped)
+                obj = json.loads(stripped.decode("utf-8"))
                 if isinstance(obj, dict):
                     if restamp_produced_at:
                         obj["produced_at"] = datetime.now(UTC).isoformat()
                     key = str(obj["order_id"]) if obj.get("order_id") is not None else None
-                    raw_bytes = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+                    try:
+                        raw_bytes = encode(obj)
+                    except Exception:  # each encoder has its own errors for a field that does not fit
+                        raw_bytes = json_encoder(obj)
                 else:
-                    raw_bytes = stripped.encode("utf-8")
+                    raw_bytes = stripped
                     raw_passthrough += 1
-            except json.JSONDecodeError:
-                raw_bytes = stripped.encode("utf-8")
+            except (ValueError, RecursionError):
+                raw_bytes = stripped
                 raw_passthrough += 1
 
             pending.append((key, raw_bytes))

@@ -31,12 +31,18 @@ def load(name: str) -> dict[str, Any] | None:
     return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
 
 
+def losses(r: dict[str, Any]) -> str:
+    """Taken from the evidence: a failed drill must not be described as if it had passed."""
+    bad = [LABELS[sink] for sink, check in r["sinks"].items() if not check["ok"]]
+    return f"**wrong in {', '.join(bad)}**" if bad else "nothing lost"
+
+
 def outcome(name: str, r: dict[str, Any]) -> str:
     if name == "1_kill_sinks":
         kills = sum(s["kills"] for s in r["sinks"].values())
         fabric = r["sinks"].get("fabric", {}).get("repeated_offsets", 0)
         return (
-            f"{kills} kills across {len(r['sinks'])} sinks: nothing lost. No repeats in Postgres, "
+            f"{kills} kills across {len(r['sinks'])} sinks: {losses(r)}. No repeats in Postgres, "
             f"Snowflake or Databricks logic; {fabric} repeated offsets in the at-least-once Fabric path"
         )
     if name == "2_lose_broker":
@@ -44,7 +50,7 @@ def outcome(name: str, r: dict[str, Any]) -> str:
     if name == "3_destination_down":
         return (
             f"{r['outage_s']} s outage: Postgres fell {r['peak_lag_postgres']:,} behind, the other sink "
-            f"at most {r['peak_lag_databricks']:,}; nothing lost"
+            f"at most {r['peak_lag_databricks']:,}; {losses(r)}"
         )
     if name == "4_poison_event":
         return f"{r['dead_letters']} of {r['poison_sent']} in the DLQ, {r['crashes']} crashes, later events stored"
@@ -72,7 +78,7 @@ def benchmark_table() -> str:
         return "Not measured yet: `python -m chaos.benchmark`"
     env = r["environment"]
     lines = [
-        f"Measured {r['started_at'][:10]} on {env['hardware']}. Kafka 4.4.0, {env['brokers']} brokers, "
+        f"Measured {r['started_at'][:10]} on {env['hardware']}. Kafka {env['kafka'].rpartition(':')[2]}, {env['brokers']} brokers, "
         f"{env['partitions']} partitions, replication factor {env['replication_factor']}, one consumer "
         "process. Everything, brokers included, shared this one machine.",
         "",

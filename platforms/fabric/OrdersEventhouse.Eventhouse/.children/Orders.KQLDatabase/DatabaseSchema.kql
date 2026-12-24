@@ -1,4 +1,4 @@
-// Run the commands one at a time.
+// Fabric runs this script at every deployment, so each command must be safe to repeat.
 
 .create-merge table OrdersRaw (
     event_id: string, event_type: string, order_id: string, customer_id: string,
@@ -8,9 +8,8 @@
 )
 
 // One row per event. arg_max keeps the newest version, as the Postgres sink does;
-// take_any would keep whichever arrived first.
-// `backfill` needs `async`. Point dashboards here, never at OrdersRaw.
-.create async materialized-view with (backfill=true) OrdersUnique on table OrdersRaw
+// take_any would keep whichever arrived first. Point dashboards here, never at OrdersRaw.
+.create-or-alter materialized-view OrdersUnique on table OrdersRaw
 {
     OrdersRaw
     | summarize arg_max(event_ts, *) by event_id

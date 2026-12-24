@@ -21,11 +21,12 @@ from typing import Any
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from pipeline.broker import BrokerClient, KafkaKRaftBroker, LocalPartitionedBroker
+from pipeline.broker import BrokerClient, BrokerMode, KafkaKRaftBroker, LocalPartitionedBroker
 from pipeline.models import DeadLetterEnvelope, OrderEvent
 from pipeline.serde import EventDecoder, UndecodableEvent
 from pipeline.sink import PostgresMergeSink, SinkBackend, SqliteMergeSink
@@ -37,7 +38,9 @@ app = typer.Typer(
 console = Console()
 
 
-def _open_broker(mode: str, broker_dir: Path, bootstrap_servers: str, read_only: bool = False) -> BrokerClient:
+def _open_broker(
+    mode: BrokerMode, broker_dir: Path, bootstrap_servers: str, read_only: bool = False
+) -> BrokerClient:
     if mode == "kafka":
         return KafkaKRaftBroker(bootstrap_servers)
     return LocalPartitionedBroker(broker_dir, create_if_missing=not read_only)
@@ -57,6 +60,23 @@ def _parse_envelope(value: bytes) -> DeadLetterEnvelope | None:
         return None
 
 
+def _payload_text(envelope: DeadLetterEnvelope) -> str:
+    try:
+        return base64.b64decode(envelope.raw_payload_b64).decode("utf-8", "backslashreplace")
+    except ValueError:
+        return f"(not valid base64) {envelope.raw_payload_b64}"
+
+
+def _load_patches(path: Path) -> dict[str, dict[str, Any]]:
+    try:
+        patches = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise typer.BadParameter(f"cannot read {path}: {exc}") from exc
+    if not isinstance(patches, dict) or not all(isinstance(event, dict) for event in patches.values()):
+        raise typer.BadParameter(f"{path} must map each dlq_id to a whole event: {{dlq_id: {{...}}}}")
+    return patches
+
+
 def repair_dlq_payload(
     envelope: DeadLetterEnvelope,
     patch_map: dict[str, dict[str, Any]] | None = None,
@@ -74,14 +94,17 @@ def repair_dlq_payload(
         except Exception as exc:
             return None, f"manual_patch_invalid: {exc}"
 
-    if envelope.error_code in {"MALFORMED_JSON", "DESERIALIZATION_ERROR", "FUTURE_TIMESTAMP_ERROR"}:
+    if envelope.error_code in {"MALFORMED_JSON", "FUTURE_TIMESTAMP_ERROR"}:
         # Never fabricate synthetic orders for truncated JSON, bad UTF-8, or skewed timestamps.
         # Operators must resolve these explicitly via --patch-file.
         return None, f"requires_manual_patch ({envelope.error_code})"
 
     try:
         obj = (decoder or EventDecoder()).decode(base64.b64decode(envelope.raw_payload_b64))
-    except (ValueError, UndecodableEvent):
+    except (ValueError, UndecodableEvent) as exc:
+        # An Avro event that was read without a registry decodes here once the registry is given
+        if envelope.error_code == "DESERIALIZATION_ERROR":
+            return None, f"requires_manual_patch ({exc})"
         return None, "unparseable_raw_payload"
 
     repairs: list[str] = []
@@ -94,7 +117,8 @@ def repair_dlq_payload(
         repairs.append("normalized_negative_amount")
 
     cid = obj.get("customer_id")
-    if not isinstance(cid, str) or len(cid.strip()) < 4:
+    # Only when it is missing. One that is there but invalid (a number, "C42") may identify a real customer
+    if cid is None or (isinstance(cid, str) and not cid.strip()):
         obj["customer_id"] = "cus_unknown_dlq"
         repairs.append("backfilled_missing_customer_id")
 
@@ -130,6 +154,7 @@ def replay_dlq_messages(
     """Read DLQ envelopes, repair recoverable payloads, re-publish idempotently, and audit."""
     dlq_msgs = broker.read_all_messages(dlq_topic)
     already_replayed = set() if force else sink.get_replayed_dlq_ids(statuses=("REPLAYED",))
+    known_unrecoverable = sink.get_replayed_dlq_ids(statuses=("UNRECOVERABLE",))
 
     repaired_count = 0
     unrecoverable_count = 0
@@ -143,7 +168,11 @@ def replay_dlq_messages(
         if limit is not None and considered >= limit:
             break
         env = _parse_envelope(msg.value_bytes)
-        if env is None:
+        # Postgres could not record the replay, so every run would send the event again
+        too_long = env is not None and isinstance(sink, PostgresMergeSink) and (
+            len(env.dlq_id) > 192 or len(env.original_topic) > 128
+        )
+        if env is None or too_long:
             invalid_envelopes += 1
             continue
 
@@ -158,13 +187,15 @@ def replay_dlq_messages(
             skipped_already_replayed += 1
             continue
 
-        considered += 1
         seen.add(env.dlq_id)
         fixed, reason = (
             repair_dlq_payload(env, patch_map=patch_map, decoder=decoder)
             if repair
             else (None, "repair_disabled")
         )
+        # One that fails again must not use up the limit, or the events behind it are never reached
+        if fixed is not None or env.dlq_id not in known_unrecoverable:
+            considered += 1
         if fixed is None:
             unrecoverable_count += 1
             if not dry_run:
@@ -211,6 +242,7 @@ def replay_dlq_messages(
         "skipped_already_replayed": skipped_already_replayed,
         "filtered_out": filtered_out,
         "invalid_envelopes": invalid_envelopes,
+        "unused_patches": sorted((patch_map or {}).keys() - seen),
         "dry_run": dry_run,
     }
 
@@ -220,11 +252,12 @@ def inspect(
     broker_dir: Path = typer.Option(Path(".local_broker"), help="Local broker directory"),
     db_path: Path = typer.Option(Path("data/events_sink.db"), help="SQLite sink DB path for audit status"),
     pg_dsn: str | None = typer.Option(None, envvar="PIPELINE_PG_DSN", help="PostgreSQL DSN (overrides --db-path)"),
-    mode: str = typer.Option("local", help="Broker mode: local or kafka"),
+    mode: BrokerMode = typer.Option(BrokerMode.local, help="Broker mode"),
     bootstrap_servers: str = typer.Option("127.0.0.1:9092", envvar="PIPELINE_BOOTSTRAP_SERVERS"),
     dlq_topic: str = typer.Option("orders.events.dlq"),
     error_code: str | None = typer.Option(None, help="Optional filter by error_code"),
     limit: int = typer.Option(20),
+    as_json: bool = typer.Option(False, "--json", help="Print whole ids, messages and payloads"),
 ) -> None:
     """List poison messages sitting in the DLQ topic with their replay audit status."""
     broker = _open_broker(mode, broker_dir, bootstrap_servers, read_only=True)
@@ -243,13 +276,14 @@ def inspect(
     broker.close()
 
     table = Table(title=f"Dead-Letter Queue ({dlq_topic}) - {len(msgs)} messages")
-    table.add_column("DLQ ID")
+    table.add_column("DLQ ID", overflow="fold")
     table.add_column("Partition:Offset")
     table.add_column("Error Code")
     table.add_column("Status")
     table.add_column("Message")
 
     shown = 0
+    found: list[dict[str, Any]] = []
     for m in msgs:
         if shown >= limit:
             break
@@ -259,15 +293,24 @@ def inspect(
         if error_code and env.error_code != error_code:
             continue
         status = audit_map.get(env.dlq_id, "PENDING")
+        # Escaped: the text comes from whoever wrote the event
         table.add_row(
-            env.dlq_id,
+            escape(env.dlq_id),
             f"p{env.original_partition}:{env.original_offset}",
             env.error_code,
             status,
-            env.error_message[:64],
+            escape(env.error_message[:64]),
         )
+        found.append({
+            "dlq_id": env.dlq_id, "partition": env.original_partition, "offset": env.original_offset,
+            "error_code": env.error_code, "status": status, "error_message": env.error_message,
+            "payload": _payload_text(env),
+        })
         shown += 1
-    console.print(table)
+    if as_json:
+        print(json.dumps(found, indent=2))
+    else:
+        console.print(table)
 
 
 @app.command()
@@ -275,7 +318,7 @@ def replay(
     broker_dir: Path = typer.Option(Path(".local_broker")),
     db_path: Path = typer.Option(Path("data/events_sink.db")),
     pg_dsn: str | None = typer.Option(None, envvar="PIPELINE_PG_DSN", help="PostgreSQL DSN (overrides --db-path)"),
-    mode: str = typer.Option("local", help="Broker mode: local or kafka"),
+    mode: BrokerMode = typer.Option(BrokerMode.local, help="Broker mode"),
     bootstrap_servers: str = typer.Option("127.0.0.1:9092", envvar="PIPELINE_BOOTSTRAP_SERVERS"),
     dlq_topic: str = typer.Option("orders.events.dlq"),
     target_topic: str = typer.Option("orders.events.v1"),
@@ -288,7 +331,7 @@ def replay(
     registry_url: str | None = typer.Option(None, envvar="PIPELINE_REGISTRY_URL", help="Schema Registry, needed to repair Avro events"),
 ) -> None:
     """Repair and replay recoverable DLQ poison messages back into the primary topic."""
-    patch_map = json.loads(patch_file.read_text(encoding="utf-8")) if patch_file else None
+    patch_map = _load_patches(patch_file) if patch_file else None
     broker = _open_broker(mode, broker_dir, bootstrap_servers)
     sink = _open_sink(pg_dsn, db_path)
     try:

@@ -17,7 +17,12 @@ targets:
   dev:
     default: true
     mode: development
+  # A throwaway copy for one pipeline run. The schema name keeps runs apart.
+  ci:
+    workspace:
+      root_path: /Workspace/Users/${workspace.current_user.userName}/.bundle/${bundle.name}/${var.schema}
   prod:
     mode: production
     workspace:
-      root_path: /Workspace/Shared/.bundle/${bundle.name}/${bundle.target}
+      # The home folder of the identity that deploys. In /Workspace/Shared other users could change the code
+      root_path: /Workspace/Users/${workspace.current_user.userName}/.bundle/${bundle.name}/${bundle.target}

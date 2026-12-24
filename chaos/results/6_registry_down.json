@@ -1,13 +1,13 @@
 {
   "drill": "6_registry_down",
   "passed": true,
-  "started_at": "2026-12-23T04:26:38+00:00",
-  "duration_s": 23.9,
-  "detected_after_s": 4.48,
-  "recovered_after_s": 8.69,
+  "started_at": "2026-12-24T04:13:02+00:00",
+  "duration_s": 12.2,
+  "detected_after_s": 0.82,
+  "recovered_after_s": 4.39,
   "rows_expected": 2000,
   "rows_found": 2000,
-  "outage_s": 5.1,
+  "outage_s": 1.9,
   "running_consumers_crashed": 0,
   "new_consumer_failed_loudly": true,
   "new_consumer_ok_after_recovery": true,
@@ -30,9 +30,9 @@
     }
   },
   "environment": {
-    "hardware": "11th Gen Intel(R) Core(TM) i5-1135G7 @ 2.40GHz, 8 threads",
-    "os": "Windows-11",
-    "kafka": "kafka-local:4.4.0",
+    "hardware": "AMD EPYC 9V74 80-Core Processor, 4 threads",
+    "os": "Linux-7.0.0-1024-azure-x86_64-with-glibc2.43",
+    "kafka": "apache/kafka:4.4.0",
     "brokers": 3,
     "partitions": 3,
     "replication_factor": 3

@@ -1,0 +1,5 @@
+{
+  "$schema": "https://developer.microsoft.com/json-schemas/fabric/gitIntegration/platformProperties/2.0.0/schema.json",
+  "metadata": { "type": "KQLDatabase", "displayName": "Orders" },
+  "config": { "version": "2.0", "logicalId": "9e2f7b64-1a3d-4c58-b0e6-d47c81f5a923" }
+}

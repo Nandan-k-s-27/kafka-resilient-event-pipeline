@@ -63,8 +63,22 @@ def reconcile_rows(expected: dict[Offset, str], stored: Iterable[dict[str, Any]]
     )
 
 
-def reconcile_query(expected: dict[Offset, str], table: str, dialect: str = "sql") -> str:
-    """A query for the destination itself. It returns one row per partition that is wrong."""
+def _still_in_topic(oldest: dict[int, int] | None, is_: str, and_: str, or_: str) -> str:
+    """A filter that leaves out rows older than the topic, which retention has cut off. A partition the
+    topic does not have is kept, because rows from it are wrong."""
+    if not oldest or not any(oldest.values()):
+        return ""
+    known = [f"(_kafka_partition {is_} {p} {and_} _kafka_offset >= {low})" for p, low in sorted(oldest.items())]
+    return f" {or_} ".join([*known, f"_kafka_partition < 0 {or_} _kafka_partition > {max(oldest)}"])
+
+
+def reconcile_query(
+    expected: dict[Offset, str], table: str, dialect: str = "sql", oldest: dict[int, int] | None = None
+) -> str:
+    """A query for the destination itself. It returns one row per partition that is wrong.
+
+    `oldest` is the first offset each partition still holds; the destination may well hold older rows.
+    """
     per_partition: dict[int, list[int]] = {}
     for partition, offset in expected:
         per_partition.setdefault(partition, []).append(offset)
@@ -74,10 +88,12 @@ def reconcile_query(expected: dict[Offset, str], table: str, dialect: str = "sql
 
     if dialect == "kql":
         values = ",\n    ".join(", ".join(f"long({v})" for v in fact) for fact in facts)
+        kept = _still_in_topic(oldest, "==", "and", "or")
+        where = f"\n| where {kept}" if kept else ""
         return f"""let expected = datatable(p: long, n: long, first: long, last: long, checksum: long) [
     {values}
 ];
-let stored = {table}
+let stored = {table}{where}
 | summarize stored_rows = count(), distinct_offsets = count_distinct(_kafka_offset),
     first_offset = min(_kafka_offset), last_offset = max(_kafka_offset), offset_sum = sum(_kafka_offset)
     by p = tolong(_kafka_partition);
@@ -91,6 +107,8 @@ expected
         f"SELECT {p} AS p, {n} AS n, {lo} AS first_o, {hi} AS last_o, {total} AS checksum"
         for p, n, lo, hi, total in facts
     )
+    kept = _still_in_topic(oldest, "=", "AND", "OR")
+    where = f"\n    WHERE {kept}" if kept else ""
     return f"""WITH expected AS (
     {values}
 ), stored AS (
@@ -98,7 +116,7 @@ expected
            COUNT(DISTINCT _kafka_offset) AS distinct_offsets,
            MIN(_kafka_offset) AS first_offset, MAX(_kafka_offset) AS last_offset,
            SUM(_kafka_offset) AS offset_sum
-    FROM {table}
+    FROM {table}{where}
     GROUP BY _kafka_partition
 )
 SELECT expected.*, stored.*
@@ -106,3 +124,16 @@ FROM expected FULL OUTER JOIN stored ON stored.p = expected.p
 WHERE expected.p IS NULL OR stored.p IS NULL
    OR stored_rows <> n OR distinct_offsets <> n
    OR first_offset <> first_o OR last_offset <> last_o OR offset_sum <> checksum;"""
+
+
+def unique_query(expected: dict[Offset, str], view: str, dialect: str = "sql") -> str:
+    """The same for a unique view: returns a row unless it holds every event exactly once."""
+    n = len(set(expected.values()))
+    if dialect == "kql":
+        return f"{view} | summarize n = count(), events = count_distinct(event_id) | where n != {n} or events != {n}"
+    if dialect != "sql":
+        raise ValueError(f"Unknown dialect: {dialect}")
+    return (
+        f"SELECT COUNT(*) AS n, COUNT(DISTINCT event_id) AS events FROM {view} "
+        f"HAVING COUNT(*) <> {n} OR COUNT(DISTINCT event_id) <> {n};"
+    )

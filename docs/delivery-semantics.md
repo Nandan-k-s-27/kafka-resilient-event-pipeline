@@ -34,10 +34,15 @@ destination for its last offset and continues from there. Resending blindly is h
 
 - The core consumer owns the DLQ. Cloud sinks apply the same validation, skip the same events and count
   them as `skipped`. A repaired event returns through the topic and reaches every sink.
+- A poison event of more than about 700 KB does not fit in the DLQ, because its envelope is larger than
+  the event. The envelope then holds the first 1 KB and the offset of the original.
 - Late events are quarantined in Postgres. Cloud tables keep them, because they are a copy of the topic.
-- A timestamp more than 5 minutes ahead is poison. Cloud sinks compare it with the record's own Kafka
-  timestamp, so a replay next week gives the same answer. The core consumer compares it with the clock,
-  so it can accept, on a much later replay, an event it once rejected.
+- The late topic is at-least-once: after a crash an event can appear in it twice. `event_id` is the same.
+- A timestamp more than 5 minutes ahead is poison. Every sink compares it with the record's own Kafka
+  timestamp, so a replay next week gives the same answer. If that timestamp is unusable (missing, before
+  the year 2000 or in the future), the clock is used instead.
+- When two versions of an event have the same `event_ts`, the one with the lowest partition and offset
+  wins. Fabric is the exception: its `arg_max` may keep either.
 
 ## Known limits
 
@@ -46,6 +51,9 @@ destination for its last offset and continues from there. Resending blindly is h
   The unique view hides the repeats. Snowflake is protected: re-opening a channel cuts off the old one.
 - **Snowflake deletes idle channels after 30 days**, with their offsets. A sink that was off for longer
   falls back to its Kafka group offset.
+- **A topic that is deleted and created again** restarts at offset 0. Sinks that store their own offset
+  take the new events for old ones and skip them. Use a new name instead.
+- **`sink --drain` stops at the end the topic had when it started.** Later events wait for the next run.
 - **Retention is 7 days.** A sink that is down for longer loses what was deleted. Kafka reports no error
   for this, so the pipeline compares offsets itself, logs `DATA LOSS` and raises `EventsExpired`.
 
