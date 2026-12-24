@@ -21,7 +21,7 @@ flowchart LR
   PR["Pull request"] --> V["verify<br/>deploy a throwaway copy, send 2,000 events,<br/>compare with the topic, delete the copy"]
   M["Merge to main"] --> V
   V -->|"main only"| D["deploy<br/>production"]
-  D --> R["run<br/>store what is new in Kafka"]
+  D --> R["run<br/>store what is new in Kafka,<br/>with the commit that is deployed"]
   H["Every hour"] --> R
 ```
 
@@ -31,7 +31,9 @@ flowchart LR
 - **deploy** stops if it would delete stored data: a bundle asks before it deletes a schema or volume,
   and the Snowflake job checks the plan for dropped databases, schemas and tables. The Fabric job never
   deletes items.
-- **run** needs a Kafka cluster that GitHub's runners can reach. Without one it is skipped. For lower
+- **run** uses the commit that was last deployed, never a newer one that is still being verified or has
+  failed. [`deployed_commit.py`](../scripts/deployed_commit.py) finds it in the history of the workflow.
+  It needs a Kafka cluster that GitHub's runners can reach. Without one it is skipped. For lower
   delay than an hour, run the [container image](../Dockerfile) somewhere instead.
 
 ## Set it up once
@@ -51,7 +53,22 @@ Fabric needs two more clicks in its admin portal; the script tells you which. St
 `gh workflow run databricks.yml` (or `snowflake.yml`, `fabric.yml`).
 
 The script creates separate identities for `staging` and `production`, and only the main branch can use
-the second. Run it again to replace the Databricks secret and the Snowflake keys.
+the second. Run it again to replace the Databricks secrets and the Snowflake keys. The old
+ones stop working, so give each repository its own workspace or account.
+
+The Fabric command stops if an Entra application has the expected name but does not trust this repository. If
+the application is yours, for example after an interrupted setup, add `--reuse-existing`.
+
+## Locked packages
+
+Every job that holds credentials installs exact versions with checked hashes. After you change a dependency in
+`pyproject.toml`, run the command in the first lines of each file again; a test fails if you forget.
+
+| File | Used by |
+|---|---|
+| [`requirements.lock`](../requirements.lock) | Container image, Databricks and Snowflake jobs |
+| [`platforms/fabric/requirements.lock`](../platforms/fabric/requirements.lock) | Fabric jobs |
+| [`platforms/snowflake/cli.lock`](../platforms/snowflake/cli.lock) | The Snowflake CLI, which needs older versions of some packages |
 
 ## Switch it off
 
@@ -65,4 +82,7 @@ What is already deployed stays; each platform's README says how to remove it.
   `EVENTS_CI_` or `orders-ci-`.
 - GitHub pauses scheduled workflows in a public repository after 60 days without a commit.
 - If you rename the repository, GitHub changes how it identifies itself. Run the `snowflake` command again,
-  and for Fabric delete the `github` credential of both Entra applications first.
+  and `fabric` with `--reuse-existing`.
+- The production bundle is in the home folder of the deploying service principal, not in `/Workspace/Shared`,
+  where other users could change the code that production runs.
+- Deployments and hourly runs of one platform wait for each other, and none of them is dropped from the queue.

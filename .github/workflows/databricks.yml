@@ -13,6 +13,7 @@ on:
       - src/pipeline/**
       - src/cli/pipeline_cli.py
       - pyproject.toml
+      - requirements.lock
       - .github/actions/**
       - .github/workflows/databricks.yml
   push:
@@ -49,7 +50,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/test-events
         with:
-          extras: databricks
+          lock: requirements.lock
       - uses: databricks/setup-cli@29d6ef6fff8633171b332ddf59dcf0989cb3c42f  # v1.33.0, pinned: this job holds deploy credentials
       - name: Deploy a throwaway copy
         run: databricks bundle deploy --target ci
@@ -77,7 +78,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: production
-    concurrency: databricks-production
+    concurrency: &one-at-a-time
+      group: databricks-production
+      queue: max  # otherwise an hourly run would push a waiting deployment out of the queue
     env: &production
       DATABRICKS_HOST: ${{ vars.DATABRICKS_HOST }}
       DATABRICKS_CLIENT_ID: ${{ vars.DATABRICKS_CLIENT_ID }}
@@ -96,28 +99,51 @@ jobs:
       - name: Create the table and the view
         run: databricks bundle run ingest_orders --target prod
 
-  run:
+  # The newest commit on main may not have passed `verify`, so `run` uses the one that is in production
+  released:
     needs: deploy
     if: >-
       !cancelled() && vars.DEPLOY_DATABRICKS == 'true' && vars.KAFKA_BOOTSTRAP_SERVERS != '' &&
       (github.event_name == 'schedule' || needs.deploy.result == 'success')
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      commit: ${{ steps.find.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: find
+        run: python3 scripts/deployed_commit.py databricks.yml >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  run:
+    needs: released
+    # `deploy` is skipped in hourly runs, and a skipped job would skip this one too
+    if: ${{ !cancelled() && needs.released.result == 'success' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 50
     environment: production
     # Two volume sinks at once could write overlapping files
-    concurrency: databricks-production
+    concurrency: *one-at-a-time
     env: *production
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.released.outputs.commit }}
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install -e ".[databricks]"
+      - run: pip install --require-hashes -r requirements.lock
       - uses: databricks/setup-cli@29d6ef6fff8633171b332ddf59dcf0989cb3c42f  # v1.33.0
       - name: Store what is new in the topic
         env:
           PIPELINE_BOOTSTRAP_SERVERS: ${{ vars.KAFKA_BOOTSTRAP_SERVERS }}
           PIPELINE_REGISTRY_URL: ${{ vars.KAFKA_REGISTRY_URL }}
+          PIPELINE_REGISTRY_USERNAME: ${{ secrets.KAFKA_REGISTRY_USERNAME }}
+          PIPELINE_REGISTRY_PASSWORD: ${{ secrets.KAFKA_REGISTRY_PASSWORD }}
           KAFKA_SECURITY_PROTOCOL: ${{ vars.KAFKA_SECURITY_PROTOCOL }}
           KAFKA_SASL_MECHANISM: ${{ vars.KAFKA_SASL_MECHANISM }}
           KAFKA_SASL_USERNAME: ${{ secrets.KAFKA_SASL_USERNAME }}

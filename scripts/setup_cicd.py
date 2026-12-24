@@ -94,7 +94,10 @@ def databricks(
     catalog: str = typer.Option("workspace", help="Unity Catalog catalog to deploy into"),
     profile: str = typer.Option("DEFAULT", help="Profile of the Databricks CLI"),
 ) -> None:
-    """One service principal per environment, allowed to create schemas in the catalog."""
+    """One service principal per environment, allowed to create schemas in the catalog.
+
+    Running it again replaces both secrets. The old ones stop working.
+    """
 
     def cli(*command: str) -> Any:
         return run_json("databricks", *command, "--profile", profile, "--output", "json")
@@ -121,13 +124,21 @@ def databricks(
             "permissions", "update", "warehouses", warehouses[0]["id"],
             "--json", json.dumps({"access_control_list": access}),
         )
-        secret = cli("service-principal-secrets-proxy", "create", str(principal["id"]))["secret"]
+        created = cli("service-principal-secrets-proxy", "create", str(principal["id"]))
 
         set_variable("DATABRICKS_HOST", host, environment)
         set_variable("DATABRICKS_CATALOG", catalog, environment)
         set_variable("DATABRICKS_WAREHOUSE_ID", warehouses[0]["id"], environment)
         set_variable("DATABRICKS_CLIENT_ID", client_id, environment)
-        set_secret("DATABRICKS_CLIENT_SECRET", secret, environment)
+        set_secret("DATABRICKS_CLIENT_SECRET", created["secret"], environment)
+        # Only now, so that GitHub always holds a secret that works
+        for old in cli("service-principal-secrets-proxy", "list", str(principal["id"])):
+            if old["id"] != created["id"]:
+                run(
+                    "databricks", "service-principal-secrets-proxy", "delete", str(principal["id"]), old["id"],
+                    "--profile", profile,
+                )
+                print(f"revoked an older secret of {name}")
     set_variable("DEPLOY_DATABRICKS", "true")
 
 
@@ -170,6 +181,9 @@ def snowflake(
 @app.command()
 def fabric(
     capacity_id: str = typer.Option(..., help="Fabric capacity for the workspaces (portal, Admin, Capacity settings)"),
+    reuse_existing: bool = typer.Option(
+        False, help="Use an application with the expected name even if it does not trust this repository yet"
+    ),
 ) -> None:
     """One Entra application per environment that trusts GitHub."""
     prefix = subject()
@@ -178,21 +192,45 @@ def fabric(
     for environment in ENVIRONMENTS:
         name = f"orders-deploy-{environment}"
         found = run_json("az", "ad", "app", "list", "--filter", f"displayName eq '{name}'")
-        client_id = (found[0] if found else run_json("az", "ad", "app", "create", "--display-name", name))["appId"]
+        wanted = f"{prefix}:environment:{environment}"
+        trusted = {
+            application["appId"]: {
+                credential["name"]: credential["subject"]
+                for credential in run_json(
+                    "az", "ad", "app", "federated-credential", "list", "--id", application["appId"]
+                )
+            }
+            for application in found
+        }
+        # Names are not unique in Entra, so a name alone does not prove that this script made the application
+        ours = [client_id for client_id, subjects in trusted.items() if wanted in subjects.values()]
+        if ours:
+            client_id = ours[0]
+        elif not found:
+            client_id = run_json("az", "ad", "app", "create", "--display-name", name)["appId"]
+        elif reuse_existing and len(found) == 1:
+            client_id = found[0]["appId"]
+        else:
+            raise SystemExit(
+                f"{len(found)} Entra application(s) called {name} exist, and none trusts this repository. "
+                "If there is one and it is yours, add --reuse-existing. Otherwise rename or delete them first."
+            )
         if not run_json("az", "ad", "sp", "list", "--filter", f"appId eq '{client_id}'"):
             run("az", "ad", "sp", "create", "--id", client_id)
-        trusted = run_json("az", "ad", "app", "federated-credential", "list", "--id", client_id)
-        if "github" not in [credential["name"] for credential in trusted]:
+        if not ours:
             credential = {
-                "name": "github", "issuer": ISSUER, "subject": f"{prefix}:environment:{environment}",
+                "name": "github", "issuer": ISSUER, "subject": wanted,
                 "audiences": ["api://AzureADTokenExchange"],
             }
             with tempfile.TemporaryDirectory() as folder:
                 # From a file: az is a .cmd on Windows, which would lose the quotes
                 file = Path(folder) / "credential.json"
                 file.write_text(json.dumps(credential), encoding="utf-8")
+                # A renamed repository leaves a credential with its old name behind
+                change = ["update", "--federated-credential-id", "github"] if "github" in trusted.get(
+                    client_id, {}) else ["create"]
                 run(
-                    "az", "ad", "app", "federated-credential", "create",
+                    "az", "ad", "app", "federated-credential", *change,
                     "--id", client_id, "--parameters", str(file),
                 )
         set_variable("AZURE_TENANT_ID", tenant, environment)
@@ -222,6 +260,9 @@ def kafka(
         set_secret("KAFKA_SASL_PASSWORD", getpass.getpass("Kafka password: "), "production")
     if registry_url:
         set_variable("KAFKA_REGISTRY_URL", registry_url, "production")
+        if username := input("Schema Registry user name (empty if it needs none): "):
+            set_secret("KAFKA_REGISTRY_USERNAME", username, "production")
+            set_secret("KAFKA_REGISTRY_PASSWORD", getpass.getpass("Schema Registry password: "), "production")
     # Last, and on the repository: the workflows read it to decide whether to run at all
     set_variable("KAFKA_BOOTSTRAP_SERVERS", bootstrap_servers)
 

@@ -13,6 +13,7 @@ on:
       - src/pipeline/**
       - src/cli/pipeline_cli.py
       - pyproject.toml
+      - requirements.lock
       - .github/actions/**
       - .github/workflows/snowflake.yml
   push:
@@ -30,7 +31,6 @@ defaults:
     shell: bash  # adds pipefail, so a failed query cannot look like an empty one
 
 env:
-  SNOWFLAKE_CLI: snowflake-cli==3.36.0
   SNOWFLAKE_WAREHOUSE: ORDERS_DEPLOY_WH
   # The CLI signs in as this GitHub job. No password or key is stored.
   SNOWFLAKE_AUTHENTICATOR: WORKLOAD_IDENTITY
@@ -58,8 +58,8 @@ jobs:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/test-events
         with:
-          extras: snowflake
-      - run: pipx install "$SNOWFLAKE_CLI"
+          lock: requirements.lock
+      - uses: ./.github/actions/snowflake-cli
       - name: Deploy a throwaway copy
         working-directory: platforms/snowflake
         run: |
@@ -94,7 +94,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: production
-    concurrency: snowflake-production
+    concurrency: &one-at-a-time
+      group: snowflake-production
+      queue: max  # otherwise an hourly run would push a waiting deployment out of the queue
     permissions: *sign-in
     env:
       SNOWFLAKE_ACCOUNT: ${{ vars.SNOWFLAKE_ACCOUNT }}
@@ -106,7 +108,7 @@ jobs:
         working-directory: platforms/snowflake
     steps:
       - uses: actions/checkout@v7
-      - run: pipx install "$SNOWFLAKE_CLI"
+      - uses: ./.github/actions/snowflake-cli
       - run: snow dcm create --target PRODUCTION --if-not-exists -x
       - run: snow dcm plan --target PRODUCTION --save-output -x
       - name: Stop if the plan would delete data
@@ -115,21 +117,42 @@ jobs:
             | if length > 0 then error("the plan drops \(map(.object_id.fqn))") else true end' out/plan_result.json
       - run: snow dcm deploy --target PRODUCTION -x
 
-  run:
+  # The newest commit on main may not have passed `verify`, so `run` uses the one that is in production
+  released:
     needs: deploy
     if: >-
       !cancelled() && vars.DEPLOY_SNOWFLAKE == 'true' && vars.KAFKA_BOOTSTRAP_SERVERS != '' &&
       (github.event_name == 'schedule' || needs.deploy.result == 'success')
     runs-on: ubuntu-latest
-    timeout-minutes: 50
-    environment: production
-    concurrency: snowflake-production
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      commit: ${{ steps.find.outputs.commit }}
     steps:
       - uses: actions/checkout@v7
+      - id: find
+        run: python3 scripts/deployed_commit.py snowflake.yml >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  run:
+    needs: released
+    # `deploy` is skipped in hourly runs, and a skipped job would skip this one too
+    if: ${{ !cancelled() && needs.released.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    environment: production
+    concurrency: *one-at-a-time
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.released.outputs.commit }}
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install -e ".[snowflake]"
+      - run: pip install --require-hashes -r requirements.lock
       - name: Store what is new in the topic
         run: bash platforms/snowflake/sink.sh
         env:
@@ -140,6 +163,8 @@ jobs:
           SINK_PRIVATE_KEY: ${{ secrets.SNOWFLAKE_SINK_PRIVATE_KEY }}
           PIPELINE_BOOTSTRAP_SERVERS: ${{ vars.KAFKA_BOOTSTRAP_SERVERS }}
           PIPELINE_REGISTRY_URL: ${{ vars.KAFKA_REGISTRY_URL }}
+          PIPELINE_REGISTRY_USERNAME: ${{ secrets.KAFKA_REGISTRY_USERNAME }}
+          PIPELINE_REGISTRY_PASSWORD: ${{ secrets.KAFKA_REGISTRY_PASSWORD }}
           KAFKA_SECURITY_PROTOCOL: ${{ vars.KAFKA_SECURITY_PROTOCOL }}
           KAFKA_SASL_MECHANISM: ${{ vars.KAFKA_SASL_MECHANISM }}
           KAFKA_SASL_USERNAME: ${{ secrets.KAFKA_SASL_USERNAME }}

@@ -4,16 +4,21 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
+import sys
+import tomllib
 from pathlib import Path
 from types import SimpleNamespace
 
 import jinja2
 import pytest
 import yaml
+from packaging.requirements import Requirement
 
 from pipeline.sinks.databricks_files import ROW_SCHEMA
 from platforms.fabric import fabric
 from scripts import setup_cicd
+from scripts.deployed_commit import deployed_commit
 
 ROOT = Path(__file__).resolve().parents[1]
 PLATFORMS = ROOT / "platforms"
@@ -194,3 +199,189 @@ def test_snowflake_setup_never_puts_a_private_key_on_a_command_line(monkeypatch)
     assert not any("PRIVATE KEY" in part for command, _ in calls for part in command)
     # Switched on last, when everything it needs exists
     assert calls[-1] == (("gh", "variable", "set", "DEPLOY_SNOWFLAKE"), "true")
+
+
+CLOUDS = ("databricks", "fabric", "snowflake")
+
+
+def _jobs(cloud: str) -> dict[str, dict]:
+    return yaml.safe_load((WORKFLOWS / f"{cloud}.yml").read_text(encoding="utf-8"))["jobs"]
+
+
+@pytest.mark.parametrize("cloud", CLOUDS)
+def test_hourly_runs_use_the_commit_that_was_deployed(cloud: str) -> None:
+    jobs = _jobs(cloud)
+    assert f"deployed_commit.py {cloud}.yml" in json.dumps(jobs["released"])
+    assert jobs["run"]["needs"] == "released"
+    checkout = jobs["run"]["steps"][0]
+    assert checkout["with"]["ref"] == "${{ needs.released.outputs.commit }}"
+    # The script finds deployments by the name of this job
+    assert jobs["deploy"]["needs"] == "verify" and "name" not in jobs["deploy"]
+
+
+@pytest.mark.parametrize("cloud", CLOUDS)
+def test_a_waiting_deployment_is_not_cancelled(cloud: str) -> None:
+    jobs = _jobs(cloud)
+    expected = {"group": f"{cloud}-production", "queue": "max"}
+    assert jobs["deploy"]["concurrency"] == jobs["run"]["concurrency"] == expected
+
+
+def test_jobs_with_credentials_install_only_locked_packages() -> None:
+    files = [WORKFLOWS / f"{cloud}.yml" for cloud in CLOUDS] + list((ROOT / ".github" / "actions").rglob("*.yml"))
+    installs = [line for file in files for line in file.read_text(encoding="utf-8").splitlines()
+                if re.search(r"\b(pip|pip\"|pipx|uv) install\b", line)]
+    assert len(installs) == 6
+    assert all("--require-hashes -r" in line for line in installs), installs
+
+
+@pytest.mark.parametrize(
+    ("lock", "extras"),
+    [("requirements.lock", ["snowflake", "databricks"]), ("platforms/fabric/requirements.lock", ["fabric"])],
+)
+def test_lock_files_match_pyproject(lock: str, extras: list[str]) -> None:
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    wanted = [Requirement(line) for line in project["dependencies"]]
+    wanted += [Requirement(line) for extra in extras for line in project["optional-dependencies"][extra]]
+    locked = dict(re.findall(r"^([\w.-]+)==([^ ]+)", (ROOT / lock).read_text(encoding="utf-8"), re.M))
+    assert [str(r) for r in wanted if r.name not in locked or locked[r.name] not in r.specifier] == []
+
+
+def test_the_deployed_commit_is_the_last_successful_deployment() -> None:
+    def job(name: str, conclusion: str | None, at: str) -> dict:
+        return {"name": name, "conclusion": conclusion, "completed_at": at}
+
+    runs = {"push": [{"id": 4, "head_sha": "unverified"}, {"id": 3, "head_sha": "failed"}, {"id": 1, "head_sha": "old"}],
+            "workflow_dispatch": [{"id": 2, "head_sha": "good"}]}
+    jobs = {4: [job("verify", None, ""), job("deploy", None, "")],
+            3: [job("verify", "success", "2026-12-03"), job("deploy", "failure", "2026-12-03")],
+            2: [job("deploy", "success", "2026-12-02"), job("run", "failure", "2026-12-02")],
+            1: [job("deploy", "success", "2026-12-01")]}
+
+    def api(path: str) -> dict:
+        if found := re.match(r"runs/(\d+)/jobs", path):
+            return {"jobs": jobs[int(found[1])]}
+        assert path.startswith("workflows/databricks.yml/runs?branch=main&")
+        return {"workflow_runs": runs[re.search(r"event=(\w+)", path)[1]]}
+
+    assert deployed_commit("databricks.yml", api) == "good"
+    runs["workflow_dispatch"], runs["push"] = [], runs["push"][:2]
+    with pytest.raises(SystemExit, match="has not deployed"):
+        deployed_commit("databricks.yml", api)
+
+
+def test_production_bundle_is_not_in_a_shared_folder() -> None:
+    bundle = yaml.safe_load((PLATFORMS / "databricks" / "databricks.yml").read_text(encoding="utf-8"))
+    path = bundle["targets"]["prod"]["workspace"]["root_path"]
+    assert path.startswith("/Workspace/Users/${workspace.current_user.userName}/")
+
+
+def test_databricks_setup_revokes_the_old_secrets_last(monkeypatch) -> None:
+    calls: list[tuple[str, ...]] = []
+
+    def run(*command: str, stdin: str | None = None) -> str:
+        calls.append(command)
+        answers = {
+            ("warehouses", "list"): [{"id": "w"}],
+            ("auth", "describe"): {"details": {"host": "h"}},
+            ("service-principals", "list"): [{"applicationId": "a", "id": 7}],
+            ("service-principal-secrets-proxy", "create"): {"id": "new", "secret": "s3cret"},
+            ("service-principal-secrets-proxy", "list"): [{"id": "old"}, {"id": "new"}],
+        }
+        return json.dumps(answers.get(command[1:3], {}))
+
+    monkeypatch.setattr(setup_cicd, "run", run)
+    setup_cicd.databricks(catalog="c", profile="p")
+    revoked = [i for i, c in enumerate(calls) if c[1:3] == ("service-principal-secrets-proxy", "delete")]
+    stored = [i for i, c in enumerate(calls) if c[:3] == ("gh", "secret", "set")]
+    assert [calls[i][3:5] for i in revoked] == [("7", "old")] * 2
+    assert len(stored) == 2 and all(s < r for s, r in zip(stored, revoked, strict=True))
+    assert not any("s3cret" in part for command in calls for part in command)
+
+
+class Entra:
+    """Answers like `az` and `gh` for the Fabric setup."""
+
+    def __init__(self, existing: dict[str, list[dict[str, str]]]) -> None:
+        self.existing = existing  # application id: its federated credentials
+        self.changes: list[tuple[str, ...]] = []
+
+    def run(self, *command: str, stdin: str | None = None) -> str:
+        if command[0] == "gh":
+            return json.dumps({"full_name": "me/r", "created_at": "2025-01-01"})
+        if command[1] == "account" or command[2] == "signed-in-user":
+            return json.dumps({"tenantId": "t", "id": "me"})
+        if command[3] == "list":
+            return json.dumps([{"appId": app} for app in self.existing] if command[2] == "app" else [{"id": "sp"}])
+        if command[3:5] == ("federated-credential", "list"):
+            return json.dumps(self.existing[command[6]])
+        self.changes.append(command[3:5] if command[3] == "federated-credential" else command[2:4])
+        return json.dumps({"appId": "created"})
+
+
+def _credential(subject: str) -> dict[str, str]:
+    return {"name": "github", "subject": subject}
+
+
+@pytest.mark.parametrize("existing", [{"stranger": []}, {"a": [], "b": []}, {"x": [_credential("repo:other/r")]}])
+def test_fabric_setup_refuses_an_application_it_did_not_make(monkeypatch, existing) -> None:
+    entra = Entra(existing)
+    monkeypatch.setattr(setup_cicd, "run", entra.run)
+    with pytest.raises(SystemExit, match="none trusts this repository"):
+        setup_cicd.fabric(capacity_id="c", reuse_existing=False)
+    assert entra.changes == []
+
+
+def test_fabric_setup_can_run_again_and_can_take_over(monkeypatch) -> None:
+    def changes(existing: dict, reuse: bool) -> list[tuple[str, ...]]:
+        entra = Entra(existing)
+        monkeypatch.setattr(setup_cicd, "run", entra.run)
+        setup_cicd.fabric(capacity_id="c", reuse_existing=reuse)
+        return entra.changes
+
+    both = [{"name": e, "subject": f"repo:me/r:environment:{e}"} for e in setup_cicd.ENVIRONMENTS]
+    assert changes({"stranger": [], "ours": both}, reuse=False) == []
+    assert changes({}, reuse=False) == [("app", "create"), ("federated-credential", "create")] * 2
+    # A renamed repository: the credential exists and names the old one
+    renamed = {"ours": [_credential("repo:me/old-name:environment:staging")]}
+    assert changes(renamed, reuse=True) == [("federated-credential", "update")] * 2
+
+
+def test_kafka_setup_passes_the_registry_sign_in(monkeypatch) -> None:
+    calls: list[tuple[tuple[str, ...], str | None]] = []
+    monkeypatch.setattr(setup_cicd, "run", lambda *command, stdin=None: calls.append((command, stdin)) or "")
+    monkeypatch.setattr("builtins.input", lambda _prompt: "user")
+    monkeypatch.setattr(setup_cicd.getpass, "getpass", lambda _prompt: "pass")
+    setup_cicd.kafka("b:9092", security_protocol="SSL", sasl_mechanism="PLAIN", registry_url="https://r")
+    secrets = {command[3]: stdin for command, stdin in calls if command[1] == "secret"}
+    assert secrets == {"KAFKA_REGISTRY_USERNAME": "user", "KAFKA_REGISTRY_PASSWORD": "pass"}
+    for cloud in CLOUDS:
+        env = _jobs(cloud)["run"]["steps"][-1 if cloud != "databricks" else -2]["env"]
+        for name in ("USERNAME", "PASSWORD"):
+            assert env[f"PIPELINE_REGISTRY_{name}"] == f"${{{{ secrets.KAFKA_REGISTRY_{name} }}}}"
+
+
+def test_an_edited_schema_is_compared_with_the_published_one(tmp_path) -> None:
+    def git(*command: str) -> None:
+        subprocess.run(["git", "-C", tmp_path, *command], check=True, capture_output=True)
+
+    def check(ref: str) -> int:
+        script = ROOT / "scripts" / "check_schema_compatibility.py"
+        command = [sys.executable, script, "--compatibility", "BACKWARD_TRANSITIVE", "--baseline-ref", ref]
+        for name in ("v1.avsc", "v2.avsc", "never_published.avsc"):
+            command += ["--baseline", tmp_path / name]
+        return subprocess.run([*command, "--candidate", tmp_path / "v2.avsc"], capture_output=True).returncode
+
+    def write(name: str, *added: dict) -> None:
+        fields = [{"name": "id", "type": "string"}, *added]
+        (tmp_path / name).write_text(json.dumps({"type": "record", "name": "E", "fields": fields}), encoding="utf-8")
+
+    write("v1.avsc")
+    write("v2.avsc", {"name": "note", "type": "string", "default": ""})
+    git("init", "-q")
+    git("add", ".")
+    git("-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "commit", "-qm", "x")
+    assert check("HEAD") == 0
+    # Still reads version 1, but no longer what the published version 2 wrote
+    write("v2.avsc", {"name": "note", "type": "int", "default": 0})
+    assert check("HEAD") == 1
+    assert check("no-such-revision") == 1

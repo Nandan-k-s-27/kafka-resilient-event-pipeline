@@ -2,8 +2,8 @@ name: Kafka with test events
 description: Installs the pipeline, starts the three-broker cluster and fills the topic, faults included
 
 inputs:
-  extras:
-    description: Extra dependencies of the platform, as named in pyproject.toml
+  lock:
+    description: Lock file with the packages of the platform, the same one that production installs
     required: true
 
 runs:
@@ -13,7 +13,7 @@ runs:
       with:
         python-version: "3.12"
     - shell: bash
-      run: pip install -e ".[${{ inputs.extras }}]"
+      run: pip install --require-hashes -r "${{ inputs.lock }}"
     - shell: bash
       run: |
         docker compose up -d --wait kafka-1 kafka-2 kafka-3
