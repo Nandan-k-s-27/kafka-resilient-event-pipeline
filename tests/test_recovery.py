@@ -284,6 +284,14 @@ def test_drain_ends_while_events_keep_arriving(broker, tmp_path) -> None:
     assert runner.metrics.rows_in >= 50
 
 
+def test_every_drain_goes_to_the_new_end_of_the_topic(broker, tmp_path) -> None:
+    runner = _runner(broker, DatabricksFilesSink(LocalVolume(), str(tmp_path / "v"), TOPIC), batch_size=10)
+    for total in (50, 100):
+        replay_events(broker, TOPIC, total_events=50)
+        runner.run(threading.Event(), drain=True)
+        assert runner.metrics.rows_in == total
+
+
 class _ScriptedSource:
     """Retention deleted offsets 10-99 before this group, which had committed 10, came back."""
 

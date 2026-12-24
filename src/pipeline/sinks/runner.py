@@ -55,7 +55,7 @@ class SinkRunner:
         # Partitions whose offsets were looked at since they were assigned
         self._checked: set[int] = set()
         self._offsets: dict[int, PartitionOffsets] = {}
-        # Where `drain` stops: the end of each partition when it was first seen
+        # Where `drain` stops: the end of each partition when this run first saw it
         self._targets: dict[int, int] = {}
         self.source = open_source(self._on_assigned)
 
@@ -197,6 +197,7 @@ class SinkRunner:
         """Run until `stop` is set or, when `drain` is true, until everything that was in the topic
         at the start is stored. Events that arrive meanwhile are left for the next run."""
         self.metrics.mark_sink_write()
+        self._targets, self._offsets = {}, {}  # an earlier run ended where the topic ended then
         next_refresh = 0.0
         while not stop.is_set():
             self.metrics.beat()
