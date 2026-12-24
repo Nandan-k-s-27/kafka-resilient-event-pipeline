@@ -21,7 +21,7 @@ def main() -> None:
     parser.add_argument("--registry-url", default="http://127.0.0.1:8081")
     parser.add_argument("--subject", default="orders.events.v1-value")
     parser.add_argument("--schema", type=Path, default=Path("schemas/order_event_v1.avsc"))
-    parser.add_argument("--compatibility", default="BACKWARD", choices=["BACKWARD", "BACKWARD_TRANSITIVE"])
+    parser.add_argument("--compatibility", default="BACKWARD_TRANSITIVE", choices=["BACKWARD", "BACKWARD_TRANSITIVE"])
     args = parser.parse_args()
 
     schema = load_schema(args.schema)

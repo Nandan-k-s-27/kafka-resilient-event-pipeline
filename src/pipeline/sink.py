@@ -37,6 +37,8 @@ class BatchCommitResult:
     merge_stats: MergeBatchStats
     newly_quarantined_ids: list[str] = field(default_factory=list)
     late_duplicates_deduped: int = 0
+    # (partition, offset) of every quarantined row this batch delivered, now or in an earlier attempt
+    late_offsets_to_emit: list[tuple[int, int]] = field(default_factory=list)
 
 
 class SinkBackend(Protocol):
@@ -74,10 +76,11 @@ def _dedupe_batch_by_event_id(
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """Deduplicate incoming records on event_id before MERGE/UPSERT.
 
-    Winners are selected by newest UTC `event_ts`, breaking ties by highest
-    `(partition_id, kafka_offset)`. Returns `(winners, extra_dup_counts_per_id)`.
+    Winners are selected by newest UTC `event_ts`, breaking ties by lowest
+    `(partition_id, kafka_offset)`: the same result as merging one record at a time, and the same
+    rule as the unique views. Returns `(winners, extra_dup_counts_per_id)`.
     """
-    winners: dict[str, tuple[str, int, int, dict[str, Any]]] = {}
+    winners: dict[str, dict[str, Any]] = {}
     extra_dups: dict[str, int] = {}
 
     for r in records:
@@ -88,26 +91,31 @@ def _dedupe_batch_by_event_id(
         norm["payment_method"] = r.get("payment_method")
         norm["region"] = r.get("region", "ap-south-1")
         norm["is_late_within_wm"] = bool(r.get("is_late_within_wm", False))
-        key = (norm["event_ts"], int(norm["partition_id"]), int(norm["kafka_offset"]))
         eid = norm["event_id"]
 
         existing = winners.get(eid)
         if existing is None:
-            winners[eid] = (key[0], key[1], key[2], norm)
+            winners[eid] = norm
         else:
             extra_dups[eid] = extra_dups.get(eid, 0) + 1
-            if key > (existing[0], existing[1], existing[2]):
-                winners[eid] = (key[0], key[1], key[2], norm)
+            if _supersedes(norm, existing):
+                winners[eid] = norm
 
-    return [entry[3] for entry in winners.values()], extra_dups
+    return list(winners.values()), extra_dups
+
+
+def _supersedes(new: dict[str, Any], old: dict[str, Any]) -> bool:
+    if new["event_ts"] != old["event_ts"]:
+        return new["event_ts"] > old["event_ts"]
+    return (int(new["partition_id"]), int(new["kafka_offset"])) < (
+        int(old["partition_id"]), int(old["kafka_offset"])
+    )
 
 
 def _dedupe_late_records(records: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
     unique: dict[str, dict[str, Any]] = {}
     for r in records:
         eid = r["event_id"]
-        if eid in unique:
-            continue
         norm = dict(r)
         norm["event_ts"] = normalize_utc_iso(r["event_ts"])
         norm["produced_at"] = normalize_utc_iso(r.get("produced_at", r["event_ts"]))
@@ -116,8 +124,48 @@ def _dedupe_late_records(records: list[dict[str, Any]]) -> tuple[list[dict[str, 
         norm["schema_version"] = int(r.get("schema_version", 1))
         norm["payment_method"] = r.get("payment_method")
         norm["region"] = r.get("region", "ap-south-1")
-        unique[eid] = norm
+        if eid not in unique or _supersedes(norm, unique[eid]):
+            unique[eid] = norm
     return list(unique.values()), len(records) - len(unique)
+
+
+def _split_late(
+    rows: list[dict[str, Any]],
+    quarantined: dict[str, tuple[str, int, int]],
+    processed_ts: dict[str, str],
+) -> tuple[list[dict[str, Any]], list[tuple[int, int]]]:
+    """Return the rows to store, and the offsets to publish on the late topic.
+
+    A redelivery of an already-processed event is a duplicate, not a late arrival: after a crash or
+    seek the persisted watermark has moved past it. A row that is already in quarantine under its own
+    offset is not stored again but is published again, because the first attempt may have died between.
+    """
+    to_store: list[dict[str, Any]] = []
+    to_emit: list[tuple[int, int]] = []
+    for r in rows:
+        eid, offset = r["event_id"], (int(r["partition_id"]), int(r["kafka_offset"]))
+        held = quarantined.get(eid)
+        if held is not None and held[1:] == offset:
+            to_emit.append(offset)
+        elif (held is None or r["event_ts"] > held[0]) and not (
+            eid in processed_ts and r["event_ts"] <= processed_ts[eid]
+        ):
+            to_store.append(r)
+            to_emit.append(offset)
+    return to_store, to_emit
+
+
+_LATE_UPDATE = (
+    ", ".join(
+        f"{column} = excluded.{column}"
+        for column in (
+            "event_type", "order_id", "customer_id", "amount_cents", "currency", "event_ts", "produced_at",
+            "watermark_ts", "lateness_seconds", "partition_id", "kafka_offset", "schema_version",
+            "payment_method", "region",
+        )
+    )
+    + " WHERE excluded.event_ts > late_events_quarantine.event_ts"
+)
 
 
 class SqliteMergeSink:
@@ -331,22 +379,23 @@ class SqliteMergeSink:
         conn: sqlite3.Connection,
         records: list[dict[str, Any]],
         now_iso: str,
-    ) -> tuple[list[str], int]:
+    ) -> tuple[list[str], int, list[tuple[int, int]]]:
         if not records:
-            return [], 0
+            return [], 0, []
         unique_rows, in_batch_dups = _dedupe_late_records(records)
         event_ids = [r["event_id"] for r in unique_rows]
 
-        existing_ids: set[str] = set()
+        quarantined: dict[str, tuple[str, int, int]] = {}
         processed_ts: dict[str, str] = {}
         for i in range(0, len(event_ids), 500):
             chunk = event_ids[i : i + 500]
             placeholders = ",".join("?" for _ in chunk)
-            for (eid,) in conn.execute(
-                f"SELECT event_id FROM late_events_quarantine WHERE event_id IN ({placeholders})",
+            for eid, *held in conn.execute(
+                "SELECT event_id, event_ts, partition_id, kafka_offset FROM late_events_quarantine "
+                f"WHERE event_id IN ({placeholders})",
                 chunk,
             ):
-                existing_ids.add(eid)
+                quarantined[eid] = (held[0], held[1], held[2])
             processed_ts.update(
                 conn.execute(
                     f"SELECT event_id, event_ts FROM processed_events WHERE event_id IN ({placeholders})",
@@ -354,14 +403,7 @@ class SqliteMergeSink:
                 )
             )
 
-        # A redelivery of an already-processed event is a duplicate, not a late arrival:
-        # after a crash or seek the persisted watermark has moved past it.
-        unique_rows = [
-            r
-            for r in unique_rows
-            if r["event_id"] not in existing_ids
-            and not (r["event_id"] in processed_ts and r["event_ts"] <= processed_ts[r["event_id"]])
-        ]
+        unique_rows, to_emit = _split_late(unique_rows, quarantined, processed_ts)
         new_ids = [r["event_id"] for r in unique_rows]
         db_dups = len(event_ids) - len(new_ids)
 
@@ -393,11 +435,12 @@ class SqliteMergeSink:
                 event_ts, produced_at, watermark_ts, lateness_seconds, partition_id,
                 kafka_offset, schema_version, payment_method, region, quarantined_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(event_id) DO NOTHING
-            """,
+            ON CONFLICT(event_id) DO UPDATE SET
+            """
+            + _LATE_UPDATE,
             rows,
         )
-        return new_ids, in_batch_dups + db_dups
+        return new_ids, in_batch_dups + db_dups, to_emit
 
     def _apply_watermarks_in_tx(
         self,
@@ -446,7 +489,7 @@ class SqliteMergeSink:
         conn.execute("BEGIN IMMEDIATE")
         try:
             merge_stats = self._apply_merge_in_tx(conn, valid_records, now_iso)
-            new_late_ids, late_dups = self._apply_late_in_tx(conn, late_records, now_iso)
+            new_late_ids, late_dups, to_emit = self._apply_late_in_tx(conn, late_records, now_iso)
             self._apply_watermarks_in_tx(conn, group_id, topic, watermarks, now_iso)
             conn.execute("COMMIT")
         except Exception:
@@ -456,6 +499,7 @@ class SqliteMergeSink:
             merge_stats=merge_stats,
             newly_quarantined_ids=new_late_ids,
             late_duplicates_deduped=late_dups,
+            late_offsets_to_emit=to_emit,
         )
 
     def merge_events(self, records: list[dict[str, Any]]) -> MergeBatchStats:
@@ -569,6 +613,35 @@ class SqliteMergeSink:
         }
 
 
+# Without these, a network that goes silent blocks the consumer for minutes with no error to retry
+_CONNECTION_LIMITS = {
+    "connect_timeout": 10,
+    "keepalives_idle": 10,
+    "keepalives_interval": 5,
+    "keepalives_count": 3,
+    "tcp_user_timeout": 30_000,  # ms; only Linux applies it
+}
+
+
+def _connect_options(dsn: str) -> dict[str, int]:
+    """Our limits, minus those the connection string sets itself. Checks the string first."""
+    import psycopg
+    from psycopg.conninfo import conninfo_to_dict
+
+    try:
+        parsed = conninfo_to_dict(dsn)
+    except psycopg.Error:
+        parsed = None
+    # The driver quotes the string in its errors, password included, so its message is never shown.
+    # An unescaped @ in the password ends up in the host name.
+    if parsed is None or "@" in str(parsed.get("host") or ""):
+        raise ValueError(
+            "The Postgres connection string is not valid (not shown: it holds the password). Expected "
+            "postgresql://user:password@host:5432/database, with % written as %25 and @ as %40 in the password"
+        ) from None
+    return {name: value for name, value in _CONNECTION_LIMITS.items() if name not in parsed}
+
+
 class PostgresMergeSink:
     """Production PostgreSQL sink using temp-staged batched MERGE INTO on event_id."""
 
@@ -576,13 +649,14 @@ class PostgresMergeSink:
 
     def __init__(self, dsn: str) -> None:
         self.dsn = dsn
+        self.connect_options = _connect_options(dsn)
         self._conn: Any = None
 
     def _get_conn(self):
         import psycopg
 
         if self._conn is None or self._conn.closed:
-            self._conn = psycopg.connect(self.dsn, autocommit=True)
+            self._conn = psycopg.connect(self.dsn, autocommit=True, **self.connect_options)
         return self._conn
 
     def close(self) -> None:
@@ -711,31 +785,23 @@ class PostgresMergeSink:
         self,
         cur: Any,
         records: list[dict[str, Any]],
-    ) -> tuple[list[str], int]:
+    ) -> tuple[list[str], int, list[tuple[int, int]]]:
         if not records:
-            return [], 0
+            return [], 0, []
         unique_rows, in_batch_dups = _dedupe_late_records(records)
         event_ids = [r["event_id"] for r in unique_rows]
         cur.execute(
-            "SELECT event_id FROM late_events_quarantine WHERE event_id = ANY(%s)",
+            "SELECT event_id, event_ts, partition_id, kafka_offset FROM late_events_quarantine "
+            "WHERE event_id = ANY(%s)",
             (event_ids,),
         )
-        existing_ids = {row[0] for row in cur.fetchall()}
+        quarantined = {row[0]: (normalize_utc_iso(row[1]), row[2], row[3]) for row in cur.fetchall()}
         cur.execute(
             "SELECT event_id, event_ts FROM processed_events WHERE event_id = ANY(%s)",
             (event_ids,),
         )
-        processed_ts = dict(cur.fetchall())
-        # Redeliveries of already-processed events are duplicates, not late arrivals
-        unique_rows = [
-            r
-            for r in unique_rows
-            if r["event_id"] not in existing_ids
-            and not (
-                r["event_id"] in processed_ts
-                and normalize_utc_dt(r["event_ts"]) <= processed_ts[r["event_id"]]
-            )
-        ]
+        processed_ts = {event_id: normalize_utc_iso(ts) for event_id, ts in cur.fetchall()}
+        unique_rows, to_emit = _split_late(unique_rows, quarantined, processed_ts)
         new_ids = [r["event_id"] for r in unique_rows]
         db_dups = len(event_ids) - len(new_ids)
 
@@ -749,11 +815,12 @@ class PostgresMergeSink:
                 %(event_id)s, %(event_type)s, %(order_id)s, %(customer_id)s, %(amount_cents)s, %(currency)s,
                 %(event_ts)s, %(produced_at)s, %(watermark_ts)s, %(lateness_seconds)s, %(partition_id)s,
                 %(kafka_offset)s, %(schema_version)s, %(payment_method)s, %(region)s
-            ) ON CONFLICT (event_id) DO NOTHING
-            """,
+            ) ON CONFLICT (event_id) DO UPDATE SET
+            """
+            + _LATE_UPDATE,
             unique_rows,
         )
-        return new_ids, in_batch_dups + db_dups
+        return new_ids, in_batch_dups + db_dups, to_emit
 
     def _apply_watermarks_in_tx(
         self,
@@ -791,12 +858,13 @@ class PostgresMergeSink:
         conn = self._get_conn()
         with conn.transaction(), conn.cursor() as cur:
             merge_stats = self._apply_merge_in_tx(cur, valid_records, now_iso)
-            new_late_ids, late_dups = self._apply_late_in_tx(cur, late_records)
+            new_late_ids, late_dups, to_emit = self._apply_late_in_tx(cur, late_records)
             self._apply_watermarks_in_tx(cur, group_id, topic, watermarks)
         return BatchCommitResult(
             merge_stats=merge_stats,
             newly_quarantined_ids=new_late_ids,
             late_duplicates_deduped=late_dups,
+            late_offsets_to_emit=to_emit,
         )
 
     def merge_events(self, records: list[dict[str, Any]]) -> MergeBatchStats:

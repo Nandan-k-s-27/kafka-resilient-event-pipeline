@@ -158,9 +158,15 @@ class PipelineMetrics:
 
     def to_summary_dict(self) -> dict[str, Any]:
         with self._lock:
-            return self._summary_unlocked()
+            return {
+                **self._summary_unlocked(),
+                "e2e_latency_p50_ms": self.percentile(50),
+                "e2e_latency_p95_ms": self.percentile(95),
+                "e2e_latency_p99_ms": self.percentile(99),
+            }
 
     def _summary_unlocked(self) -> dict[str, Any]:
+        """Without the percentiles: they sort the whole window, which every scrape would pay for."""
         return {
             "rows_in": self.rows_in,
             "rows_inserted": self.rows_inserted,
@@ -175,9 +181,6 @@ class PipelineMetrics:
             "retries_total": self.retries_total,
             "events_expired": self.events_expired,
             "throughput_events_per_sec": self.throughput_eps,
-            "e2e_latency_p50_ms": self.percentile(50),
-            "e2e_latency_p95_ms": self.percentile(95),
-            "e2e_latency_p99_ms": self.percentile(99),
             "total_consumer_lag": sum(self.partition_lag.values()),
             "partition_lag": dict(self.partition_lag),
             "staleness_seconds": self.current_staleness_seconds(),
@@ -253,6 +256,8 @@ def start_metrics_server(
     """Serve Prometheus `/metrics` and `/healthz` endpoints in a background daemon thread."""
 
     class _Handler(BaseHTTPRequestHandler):
+        timeout = 5  # a client that connects and stays silent must not hold a thread for ever
+
         def do_GET(self) -> None:
             if self.path == "/metrics":
                 body = metrics.export_prometheus_text().encode("utf-8")

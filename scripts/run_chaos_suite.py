@@ -15,6 +15,7 @@ clock-skew guard), and idempotent DLQ replay CLI:
 
 from __future__ import annotations
 
+import argparse
 import json
 import random
 import shutil
@@ -379,6 +380,9 @@ def write_chaos_log(results: list[dict[str, Any]], out_path: Path) -> None:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Run the chaos scenarios on the local file broker, without Kafka")
+    parser.add_argument("--write-log", action="store_true", help="Replace CHAOS_LOG.md with the new figures")
+    args = parser.parse_args()
     work_root = PROJECT_ROOT / ".local_broker" / "chaos_runs"
     results = [
         run_chaos_1_kill_mid_batch(work_root),
@@ -386,7 +390,8 @@ def main() -> None:
         run_chaos_3_malformed_and_dlq_replay(work_root),
         run_chaos_4_burst_ceiling(work_root),
     ]
-    write_chaos_log(results, PROJECT_ROOT / "CHAOS_LOG.md")
+    if args.write_log:
+        write_chaos_log(results, PROJECT_ROOT / "CHAOS_LOG.md")
     print(json.dumps(results, indent=2))
 
 

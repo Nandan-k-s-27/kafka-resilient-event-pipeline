@@ -68,6 +68,25 @@ def normalize_utc_iso(value: datetime | str) -> str:
     return normalize_utc_dt(value).isoformat(timespec="microseconds")
 
 
+# Records older than this carry no real timestamp, or one in seconds instead of milliseconds
+EARLIEST_RECORD_MS = 946_684_800_000  # 2000-01-01
+
+
+def record_time(timestamp_ms: int) -> datetime:
+    """When a Kafka record was sent. An event may not be much newer than this.
+
+    Judging an event by its own record, not by the clock, gives the same verdict in every sink and
+    on every replay. A timestamp that cannot be right is replaced by the current time.
+    """
+    now = datetime.now(UTC)
+    if EARLIEST_RECORD_MS <= timestamp_ms <= now.timestamp() * 1000:
+        return datetime.fromtimestamp(timestamp_ms / 1000, UTC)
+    return now
+
+
+REPLAY_MARKER = re.compile(r"dlq_.+_p\d+_o\d+")
+
+
 def make_dlq_id(topic: str, partition: int, offset: int) -> str:
     """Return a deterministic, replay-safe DLQ identifier per Kafka record."""
     return f"dlq_{topic}_p{partition}_o{offset}"
@@ -150,13 +169,21 @@ class OrderEvent(BaseModel):
 class DeadLetterEnvelope(BaseModel):
     """Structured wrapper published to orders.events.dlq on poison pill failures."""
 
+    # Limited to what the audit table can hold, so that a forged envelope is skipped, not fatal
     dlq_id: str
     original_topic: str
-    original_partition: int
-    original_offset: int
+    original_partition: int = Field(ge=0, le=MAX_INT32)
+    original_offset: int = Field(ge=0, le=MAX_INT64)
     raw_payload_b64: str
     error_code: ErrorCode
     error_message: str
+
+    @field_validator("dlq_id", "original_topic")
+    @classmethod
+    def validate_storable_name(cls, v: str) -> str:
+        if UNSTORABLE_TEXT.search(v):
+            raise ValueError("Text contains NUL or unpaired surrogate characters")
+        return v
 
     @field_validator("error_message")
     @classmethod

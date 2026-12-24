@@ -13,15 +13,24 @@ import base64
 import hashlib
 import json
 import os
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 from typing import Any, BinaryIO, Protocol, TypeVar
 
 T = TypeVar("T")
+
+
+class BrokerMode(StrEnum):
+    """An enum, so that a mistyped `--mode Kafka` is refused instead of quietly meaning `local`."""
+
+    local = "local"
+    kafka = "kafka"
 
 
 @dataclass(frozen=True)
@@ -68,6 +77,7 @@ class BrokerClient(Protocol):
     def get_offsets(self, topic: str, group_id: str) -> dict[int, PartitionOffsets]: ...
     def get_lag(self, topic: str, group_id: str) -> dict[int, int]: ...
     def read_all_messages(self, topic: str) -> list[BrokerMessage]: ...
+    def iter_all_messages(self, topic: str) -> Iterator[BrokerMessage]: ...
     def seek_offsets(self, topic: str, group_id: str, offsets: dict[int, int]) -> None: ...
     def close(self) -> None: ...
 
@@ -108,10 +118,24 @@ TRANSIENT_KAFKA_ERRORS = (
 )
 
 
-def is_transient_kafka_error(err: Any) -> bool:
+# The group moved on while a batch was being written. The commit is void, but nothing is lost: the
+# events are delivered again to whichever member owns the partition now, and the write ignores repeats.
+REBALANCE_ERRORS = ("REBALANCE_IN_PROGRESS", "ILLEGAL_GENERATION", "UNKNOWN_MEMBER_ID")
+
+
+def _is_kafka_error(err: Any, names: tuple[str, ...]) -> bool:
     from confluent_kafka import KafkaError
 
-    return err.code() in {getattr(KafkaError, name) for name in TRANSIENT_KAFKA_ERRORS}
+    return err.code() in {getattr(KafkaError, name) for name in names}
+
+
+def is_transient_kafka_error(err: Any) -> bool:
+    return _is_kafka_error(err, TRANSIENT_KAFKA_ERRORS)
+
+
+def is_transient_poll_error(err: Any) -> bool:
+    """After a write that outlasted `max.poll.interval.ms`, the client rejoins the group on its next poll."""
+    return is_transient_kafka_error(err) or _is_kafka_error(err, ("_MAX_POLL_EXCEEDED",))
 
 
 def retry_transient(call: Callable[[], T], timeout_s: float = 45.0) -> T:
@@ -222,6 +246,7 @@ class LocalPartitionedBroker:
         self._lock = threading.RLock()
         self._hwm_cache: dict[tuple[str, int], tuple[int, int]] = {}
         self._poll_cursor: dict[tuple[str, str, int], tuple[int, int]] = {}
+        self._first_partition = -1  # of the previous poll
         self._lock_files: dict[tuple[str, int], BinaryIO] = {}
         if create_if_missing:
             self.root_dir.mkdir(parents=True, exist_ok=True)
@@ -229,6 +254,9 @@ class LocalPartitionedBroker:
 
     def exists(self) -> bool:
         return self.root_dir.exists()
+
+    def has_topic(self, topic: str) -> bool:
+        return self._partition_path(topic, 0).exists()
 
     @contextmanager
     def _write_locked(self, topic: str, partition: int) -> Iterator[None]:
@@ -452,7 +480,8 @@ class LocalPartitionedBroker:
                 )
                 current_offset += 1
 
-        if msgs:
+        # Also when nothing is new, or a caught-up consumer reads the whole log again on every poll
+        if msgs or current_offset == committed:
             self._poll_cursor[(group_id, topic, partition)] = (current_offset, pos)
         return msgs
 
@@ -468,27 +497,31 @@ class LocalPartitionedBroker:
         Pass 1 distributes `max_messages` evenly with remainder (e.g. 500 ->
         167, 167, 166). Pass 2 fills any remaining budget from partitions that
         still have backlog so skewed partitions never starve consumer capacity.
+        The first partition changes on every poll, or a small batch would always
+        come from the same one.
         """
         with self._lock:
             self.ensure_topic(topic, self.num_partitions)
             base_quota, remainder = divmod(max_messages, self.num_partitions)
-            quotas = [base_quota + (1 if p < remainder else 0) for p in range(self.num_partitions)]
+            self._first_partition = (self._first_partition + 1) % self.num_partitions
+            order = [(self._first_partition + i) % self.num_partitions for i in range(self.num_partitions)]
+            quotas = {p: base_quota + (1 if i < remainder else 0) for i, p in enumerate(order)}
 
             batch: list[BrokerMessage] = []
             part_end_offsets: dict[int, int] = {}
             saturated_partitions: set[int] = set()
 
-            for p in range(self.num_partitions):
+            for p in order:
                 committed = self._read_committed_offset(group_id, topic, p)
                 sliced = self._read_partition_slice(group_id, topic, p, committed, quotas[p])
                 batch.extend(sliced)
                 part_end_offsets[p] = committed + len(sliced)
-                if len(sliced) == quotas[p] and quotas[p] > 0:
+                if len(sliced) == quotas[p]:
                     saturated_partitions.add(p)
 
             remaining = max_messages - len(batch)
             if remaining > 0 and saturated_partitions:
-                for p in sorted(saturated_partitions):
+                for p in (p for p in order if p in saturated_partitions):
                     if remaining <= 0:
                         break
                     extra = self._read_partition_slice(
@@ -535,31 +568,31 @@ class LocalPartitionedBroker:
     ) -> list[BrokerMessage]:
         """Read entire topic across all partitions ordered by partition and offset."""
         with self._lock:
-            if create_missing:
-                self.ensure_topic(topic, self.num_partitions)
-            out: list[BrokerMessage] = []
-            for p in range(self.num_partitions):
-                pp = self._partition_path(topic, p)
-                if not pp.exists():
-                    continue
-                with pp.open("rb") as f:
-                    for line in f:
-                        if not line.endswith(b"\n"):
-                            break
-                        if not line.strip():
-                            continue
-                        rec = json.loads(line)
-                        out.append(
-                            BrokerMessage(
-                                topic=topic,
-                                partition=p,
-                                offset=int(rec["offset"]),
-                                key=rec.get("key"),
-                                value_bytes=base64.b64decode(rec["b64"]),
-                                timestamp_ms=int(rec["ts_ms"]),
-                            )
-                        )
-            return out
+            return list(self.iter_all_messages(topic, create_missing))
+
+    def iter_all_messages(self, topic: str, create_missing: bool = True) -> Iterator[BrokerMessage]:
+        """The same, one message at a time, for topics that do not fit in memory."""
+        if create_missing:
+            self.ensure_topic(topic, self.num_partitions)
+        for p in range(self.num_partitions):
+            pp = self._partition_path(topic, p)
+            if not pp.exists():
+                continue
+            with pp.open("rb") as f:
+                for line in f:
+                    if not line.endswith(b"\n"):
+                        break
+                    if not line.strip():
+                        continue
+                    rec = json.loads(line)
+                    yield BrokerMessage(
+                        topic=topic,
+                        partition=p,
+                        offset=int(rec["offset"]),
+                        key=rec.get("key"),
+                        value_bytes=base64.b64decode(rec["b64"]),
+                        timestamp_ms=int(rec["ts_ms"]),
+                    )
 
     def close(self) -> None:
         with self._lock:
@@ -712,7 +745,7 @@ class KafkaKRaftBroker:
                 continue
             err = m.error()
             if err is not None:
-                if is_transient_kafka_error(err):
+                if is_transient_poll_error(err):
                     continue
                 raise RuntimeError(f"Kafka consumer error on {topic}: {err}")
             out.append(self.to_message(m))
@@ -732,11 +765,16 @@ class KafkaKRaftBroker:
         )
 
     def commit_offsets(self, topic: str, group_id: str, offsets: dict[int, int]) -> None:
-        from confluent_kafka import TopicPartition
+        from confluent_kafka import KafkaException, TopicPartition
 
         consumer = self._get_consumer(topic, group_id)
         tps = [TopicPartition(topic, p, off) for p, off in offsets.items()]
-        retry_transient(lambda: consumer.commit(offsets=tps, asynchronous=False))
+        try:
+            retry_transient(lambda: consumer.commit(offsets=tps, asynchronous=False))
+        except KafkaException as exc:
+            if not _is_kafka_error(exc.args[0], REBALANCE_ERRORS):
+                raise
+            print(f"[broker] offset commit skipped, the group is rebalancing: {exc}", file=sys.stderr, flush=True)
 
     def seek_offsets(self, topic: str, group_id: str, offsets: dict[int, int]) -> None:
         from confluent_kafka import TopicPartition
@@ -769,6 +807,10 @@ class KafkaKRaftBroker:
 
     def read_all_messages(self, topic: str, timeout_s: float = 1.0) -> list[BrokerMessage]:
         """Read all retained messages across partitions using an ephemeral inspector group."""
+        return list(self.iter_all_messages(topic, timeout_s))
+
+    def iter_all_messages(self, topic: str, timeout_s: float = 1.0) -> Iterator[BrokerMessage]:
+        """The same, one message at a time, for topics that do not fit in memory."""
         from confluent_kafka import Consumer, TopicPartition
 
         inspector = Consumer(
@@ -779,11 +821,10 @@ class KafkaKRaftBroker:
                 "auto.offset.reset": "earliest",
             }
         )
-        out: list[BrokerMessage] = []
         try:
             md = inspector.list_topics(topic, timeout=5)
             if topic not in md.topics:
-                return []
+                return
             tps = []
             highs: dict[int, int] = {}
             for p in sorted(md.topics[topic].partitions):
@@ -792,7 +833,7 @@ class KafkaKRaftBroker:
                     tps.append(TopicPartition(topic, p, low))
                     highs[p] = high
             if not tps:
-                return []
+                return
             inspector.assign(tps)
             done: set[int] = set()
             empty_polls = 0
@@ -807,12 +848,14 @@ class KafkaKRaftBroker:
                 for m in batch:
                     if m is None or m.error():
                         continue
-                    out.append(self.to_message(m))
-                    if m.offset() + 1 >= highs[m.partition()]:
-                        done.add(m.partition())
+                    msg = self.to_message(m)
+                    # Newer than the start of this read: a busy partition must not outrun the others
+                    if msg.offset < highs[msg.partition]:
+                        yield msg
+                    if msg.offset + 1 >= highs[msg.partition]:
+                        done.add(msg.partition)
         finally:
             inspector.close()
-        return out
 
     def close(self) -> None:
         try:

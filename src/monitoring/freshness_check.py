@@ -20,11 +20,14 @@ from pipeline.sink import PostgresMergeSink, SqliteMergeSink
 
 
 def _emit_webhook_alert(webhook_url: str, payload: dict[str, Any]) -> None:
+    # Never mask SLA exit code 2 if the webhook fails. The URL itself is a secret, so it is not printed
     try:
-        requests.post(webhook_url, json=payload, timeout=5)
-    except Exception:
-        # Never mask SLA exit code 2 if webhook endpoint is unreachable
-        return
+        resp = requests.post(webhook_url, json=payload, timeout=5)
+        problem = None if resp.ok else f"HTTP {resp.status_code}"
+    except Exception as exc:
+        problem = type(exc).__name__
+    if problem:
+        print(f"the alert webhook failed: {problem}", file=sys.stderr)
 
 
 def evaluate_freshness(
@@ -70,7 +73,7 @@ def evaluate_freshness(
     sink = PostgresMergeSink(pg_dsn) if pg_dsn else SqliteMergeSink(db_path, read_only=True)
     try:
         if isinstance(broker, LocalPartitionedBroker):
-            lag_by_part = broker.get_lag(topic, group_id, create_missing=False)
+            lag_by_part = broker.get_lag(topic, group_id, create_missing=False) if broker.has_topic(topic) else {}
             dlq_msgs = broker.read_all_messages(dlq_topic, create_missing=False)
         else:
             lag_by_part = broker.get_lag(topic, group_id)
@@ -111,6 +114,8 @@ def evaluate_freshness(
     dlq_breach = pending_dlq > max_dlq_messages
 
     reasons: list[str] = []
+    if not lag_by_part:
+        reasons.append(f"TOPIC_MISSING ({topic})")
     if lag_breach:
         reasons.append(f"LAG_BREACH ({total_lag} > {max_lag_messages})")
     if skew_breach:
@@ -167,7 +172,10 @@ def main() -> None:
     parser.add_argument("--max-partition-lag", type=int, default=None)
     parser.add_argument("--max-staleness-seconds", type=float, default=120.0)
     parser.add_argument("--max-dlq", type=int, default=0)
-    parser.add_argument("--webhook-url", default=None)
+    parser.add_argument(
+        "--webhook-url", default=os.environ.get("PIPELINE_WEBHOOK_URL"),
+        help="Better set as PIPELINE_WEBHOOK_URL: other users can see command lines",
+    )
     args = parser.parse_args()
 
     try:

@@ -9,10 +9,12 @@
 **[The pipeline](../../docs/cicd.md) does everything below.** By hand, after that setup:
 
 ```bash
-cd platforms/snowflake && export SNOWFLAKE_ROLE=ORDERS_DEPLOY_PRODUCTION   # SYSADMIN holds this role
+cd platforms/snowflake
+export SNOWFLAKE_ROLE=ORDERS_DEPLOY_PRODUCTION   # SYSADMIN holds this role
 snow dcm create --target PRODUCTION --if-not-exists
 snow dcm plan --target PRODUCTION       # shows what would change
 snow dcm deploy --target PRODUCTION
+unset SNOWFLAKE_ROLE && cd ../..         # everything below runs from the repository root
 ```
 
 For a sink that keeps running, make a key pair, give its public half to `ORDERS_SINK_SVC_PRODUCTION`,
@@ -20,9 +22,10 @@ copy `profile.json.example` to `profile.json` and fill it in. `RSA_PUBLIC_KEY` h
 use `RSA_PUBLIC_KEY_2` to keep both:
 
 ```bash
-openssl genrsa 2048 | openssl pkcs8 -topk8 -nocrypt -inform PEM -out rsa_key.p8
-openssl rsa -in rsa_key.p8 -pubout | grep -v "PUBLIC KEY" | tr -d '\n'
-snow sql -q "ALTER USER ORDERS_SINK_SVC_PRODUCTION SET RSA_PUBLIC_KEY_2 = '<public key>'"
+openssl genrsa 2048 | openssl pkcs8 -topk8 -nocrypt -inform PEM -out platforms/snowflake/rsa_key.p8
+openssl rsa -in platforms/snowflake/rsa_key.p8 -pubout | grep -v "PUBLIC KEY" | tr -d '\n'
+snow sql --role ACCOUNTADMIN \
+  -q "ALTER USER ORDERS_SINK_SVC_PRODUCTION SET RSA_PUBLIC_KEY_2 = '<public key>'"
 ```
 
 ```bash

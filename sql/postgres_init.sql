@@ -75,4 +75,4 @@ CREATE TABLE IF NOT EXISTS dlq_replay_audit (
 --      - WHEN MATCHED AND src.event_ts > tgt.event_ts -> update ALL mutable columns & update_count + 1
 --      - WHEN MATCHED AND src.event_ts <= tgt.event_ts -> keep payload & committed_at intact, bump duplicate_count
 --      - WHEN NOT MATCHED -> INSERT
---   4. Insert late_events_quarantine (ON CONFLICT DO NOTHING) & monotonic consumer_watermarks in SAME transaction!
+--   4. Upsert late_events_quarantine (newest event_ts wins) & monotonic consumer_watermarks in SAME transaction!
