@@ -90,7 +90,7 @@ def reconcile_query(
         values = ",\n    ".join(", ".join(f"long({v})" for v in fact) for fact in facts)
         kept = _still_in_topic(oldest, "==", "and", "or")
         where = f"\n| where {kept}" if kept else ""
-        return f"""let expected = datatable(p: long, n: long, first: long, last: long, checksum: long) [
+        return f"""let expected = datatable(p: long, n: long, first_o: long, last_o: long, checksum: long) [
     {values}
 ];
 let stored = {table}{where}
@@ -100,7 +100,7 @@ let stored = {table}{where}
 expected
 | join kind=fullouter stored on p
 | where isnull(n) or isnull(stored_rows) or stored_rows != n or distinct_offsets != n
-    or first_offset != first or last_offset != last or offset_sum != checksum"""
+    or first_offset != first_o or last_offset != last_o or offset_sum != checksum"""
     if dialect != "sql":
         raise ValueError(f"Unknown dialect: {dialect}")
     values = "\n    UNION ALL ".join(
