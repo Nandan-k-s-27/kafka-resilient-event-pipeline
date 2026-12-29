@@ -172,6 +172,21 @@ def test_only_temporary_workspaces_can_be_deleted(service) -> None:
     assert service.calls[-1] == ("DELETE", f"{fabric.API}/workspaces/w1")
 
 
+def test_fabric_sign_in_strips_whitespace_from_ids(monkeypatch) -> None:
+    captured: list[tuple[str, str, object]] = []
+    fake_identity = SimpleNamespace(
+        AzureCliCredential=lambda: "cli",
+        ClientAssertionCredential=lambda tenant, client, fn: captured.append((tenant, client, fn)) or "oidc",
+    )
+    monkeypatch.setitem(sys.modules, "azure.identity", fake_identity)
+    monkeypatch.setenv("ACTIONS_ID_TOKEN_REQUEST_URL", "https://token.actions.githubusercontent.com")
+    monkeypatch.setenv("AZURE_TENANT_ID", "tenant-id\n")
+    monkeypatch.setenv("AZURE_CLIENT_ID", "client-id \r\n")
+
+    assert fabric.sign_in() == "oidc"
+    assert captured == [("tenant-id", "client-id", fabric.github_token)]
+
+
 @pytest.mark.parametrize(
     ("created", "expected"),
     [("2026-07-14T00:00:00Z", "repo:me/r"), ("2026-12-19T16:57:59Z", "repo:me@7/r@9")],

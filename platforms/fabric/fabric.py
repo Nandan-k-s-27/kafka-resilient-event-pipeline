@@ -50,7 +50,9 @@ def sign_in() -> Any:
 
     if "ACTIONS_ID_TOKEN_REQUEST_URL" in os.environ:
         return ClientAssertionCredential(
-            os.environ["AZURE_TENANT_ID"], os.environ["AZURE_CLIENT_ID"], github_token
+            os.environ["AZURE_TENANT_ID"].strip(),
+            os.environ["AZURE_CLIENT_ID"].strip(),
+            github_token,
         )
     return AzureCliCredential()
 
@@ -102,9 +104,9 @@ class Fabric:
     def ensure_workspace(self, name: str) -> str:
         found = self.named("workspaces", name)
         if found is None:
-            body = {"displayName": name, "capacityId": os.environ["FABRIC_CAPACITY_ID"]}
+            body = {"displayName": name, "capacityId": os.environ["FABRIC_CAPACITY_ID"].strip()}
             found = self.call("POST", f"{API}/workspaces", json=body)
-            if admin := os.environ.get("FABRIC_ADMIN_ID"):
+            if admin := os.environ.get("FABRIC_ADMIN_ID", "").strip():
                 # Otherwise only the pipeline could open the workspace it made
                 role = {"principal": {"id": admin, "type": "User"}, "role": "Admin"}
                 self.call("POST", f"{API}/workspaces/{found['id']}/roleAssignments", json=role)
